@@ -30,8 +30,8 @@
     "prepare": "titan-egress-scan install-hook || echo \"egress-scan: pre-push hook not installed; run npm ci, then npm run prepare\""
   },
   "dependencies": {
-    "@hono/node-server": "^2.0.12",
-    "@modelcontextprotocol/sdk": "^1.29.0",
+    "@hono/node-server": "^2.1.6",
+    "@modelcontextprotocol/sdk": "^1.32.0",
     "@titan-design/agent-lifecycle": "^0.1.10",
     "@titan-design/agent-protocol": "^0.10.0",
     "@titan-design/agent-surface": "^0.4.0",
@@ -50,12 +50,12 @@
     "@titan-design/store-sqlite": "^0.5.0",
     "@titan-design/worktree": "^0.4.0",
     "commander": "^15.0.0",
-    "hono": "^4.12.33",
+    "hono": "^4.13.26",
     "react": "^19.2.8",
     "react-dom": "^19.2.8",
     "react-native-web": "^0.21.2",
     "yaml": "^2.9.0",
-    "zod": "^4.6.5"
+    "zod": "^4.6.6"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
@@ -64,8 +64,8 @@
     "@vitejs/plugin-react": "^5.2.0",
     "prettier": "^3.3.0",
     "typescript": "^5.6.0",
-    "vite": "^7.3.6",
+    "vite": "^7.3.8",
     "vite-plugin-singlefile": "^2.3.3",
-    "vitest": "^4.1.10"
+    "vitest": "^4.1.12"
   }
 }
