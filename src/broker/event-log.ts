@@ -20,7 +20,7 @@ import { undeliveredHandoffs, type StoredHandoff } from './handoffs.js'
 import { NOTICE_LIVE } from './notice-expiry.js'
 import { newMsgId } from './msg-id.js'
 import { SEAT_HOLD_MARK } from './seat-hold.js'
-import { OWNER_CONTACT_SQL } from './event-store.js'
+import { OWNER_CONTACT_SQL, PEER_WORK_SQL } from './event-store.js'
 import type {
   AgentEventRow,
   AppendInput,
@@ -653,11 +653,8 @@ export class EventLog implements EventStore {
 
   startedPeerWorkSince(name: string, since: number): boolean {
     const row = this.db
-      .prepare(
-        `SELECT 1 FROM events WHERE actor = ? AND ts >= ? AND target NOT IN (?, ?)
-         AND kind IN ('agent_spawned', 'message') LIMIT 1`,
-      )
-      .get(name, since, name, HUMAN)
+      .prepare(`SELECT 1 FROM events WHERE actor = ? AND ts >= ? AND ${PEER_WORK_SQL} LIMIT 1`)
+      .get(name, since, HUMAN)
     return row !== undefined
   }
 

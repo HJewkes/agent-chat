@@ -18,6 +18,12 @@ export const OWNER_CONTACT_SQL = `(kind IN ('answer', 'decided')
   OR (kind = 'message' AND actor = ? AND json_extract(meta, '$.source') IS NULL))`
 
 /**
+ * Which event rows show their actor started work with a peer; its own spawn row and a word to
+ * the human do not. Every reader of this rule binds the single `?` to `HUMAN`.
+ */
+export const PEER_WORK_SQL = `(kind IN ('agent_spawned', 'message') AND target NOT IN (actor, ?))`
+
+/**
  * The storage seam. Everything downstream of the broker depends on this
  * interface, never on the sqlite-backed `EventLog` that implements it today —
  * so re-hosting the log behind a service is a matter of adding a second

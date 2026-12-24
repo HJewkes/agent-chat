@@ -1,5 +1,10 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { OWNER_CONTACT_SQL, type EventStore, type AgentEventRow } from '../../broker/event-store.js'
+import {
+  OWNER_CONTACT_SQL,
+  PEER_WORK_SQL,
+  type EventStore,
+  type AgentEventRow,
+} from '../../broker/event-store.js'
 import { pushHoldFor, type PushHold } from '../../broker/push-hold.js'
 import { HUMAN, type EventKind } from '../../protocol.js'
 import { AgentLog, groupByAgent } from '../identity.js'
@@ -73,15 +78,27 @@ function humanContactBefore(db: DatabaseSync, untilMs: number) {
       .get(name, since, untilMs, HUMAN) !== undefined
 }
 
-/** The slice of `EventStore` that `pushHoldFor` and `AgentLog` call, over rows read once. */
-type HoldStore = Pick<EventStore, 'agentEvents' | 'agentEventsFor' | 'humanContactSince'>
+/** Same rule as `EventLog.startedPeerWorkSince`, but only rows before `untilMs`. */
+function peerWorkBefore(db: DatabaseSync, untilMs: number) {
+  return (name: string, since: number): boolean =>
+    db
+      .prepare(`SELECT 1 FROM events WHERE actor = ? AND ts >= ? AND ts < ? AND ${PEER_WORK_SQL} LIMIT 1`)
+      .get(name, since, untilMs, HUMAN) !== undefined
+}
 
-function holdStore(rows: AgentEventRow[], contact: HoldStore['humanContactSince']): HoldStore {
+/** The slice of `EventStore` that `pushHoldFor` and `AgentLog` call, over rows read once. */
+type HoldStore = Pick<
+  EventStore,
+  'agentEvents' | 'agentEventsFor' | 'humanContactSince' | 'startedPeerWorkSince'
+>
+
+function holdStore(db: DatabaseSync, rows: AgentEventRow[], untilMs: number): HoldStore {
   const groups = groupByAgent(rows)
   return {
     agentEvents: () => rows,
     agentEventsFor: id => groups.get(id) ?? [],
-    humanContactSince: contact,
+    humanContactSince: humanContactBefore(db, untilMs),
+    startedPeerWorkSince: peerWorkBefore(db, untilMs),
   }
 }
 
@@ -102,7 +119,7 @@ export function readHolds(dbPath: string, names: readonly string[], untilMs: num
   try {
     const rows = agentRows(db, untilMs)
     // pushHoldFor and AgentLog call only the methods HoldStore keeps.
-    const store = holdStore(rows, humanContactBefore(db, untilMs)) as EventStore
+    const store = holdStore(db, rows, untilMs) as EventStore
     const agents = new AgentLog(store)
     const coordinators = liveCoordinators(rows)
     const holds = new Map<string, PushHold | undefined>()
