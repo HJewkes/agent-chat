@@ -14,10 +14,15 @@ import {
 } from '../protocol.js'
 import { AGENT_ID_ENV, withoutLaunchIdentity } from '../launch-identity.js'
 import { requestFingerprint, type KeyedFrame } from '../protocol-fingerprint.js'
+import { defaultLauncherDeps, launchBroker } from './broker-launcher.js'
 import { RetryKeys } from './retry-keys.js'
 import { timeoutAdvice } from './timeout-advice.js'
 import { cliEntry, home, socketPath } from '../paths.js'
 import { restartLockHolder } from '../broker/restart-lock.js'
+import { readPidFile } from '../broker/lifecycle.js'
+import { logEvent } from '../broker/log.js'
+import { waitForBroker } from './broker-wait.js'
+import { PROTOCOL_TOO_OLD, PROTOCOL_VERSION } from '../protocol-version.js'
 
 const REQUEST_TIMEOUT_MS = 5000
 
@@ -75,6 +80,20 @@ export class BrokerTimeoutError extends Error {
   }
 }
 
+/** CC-1699: one broker.log line per client-side timeout, so the failures can be counted. Never throws. */
+function logRequestTimeout(caller: string | undefined, kind: ClientMessage['t'], timeoutMs: number): void {
+  try {
+    logEvent('client_request_timeout', {
+      caller: caller ?? null,
+      kind,
+      timeoutMs,
+      brokerPid: readPidFile(),
+    })
+  } catch {
+    // The timeout error is the signal; a log that cannot be written must not replace it.
+  }
+}
+
 /** A keyed frame as written, with the fingerprint its key is remembered under (CC-1454). */
 interface Keyed {
   frame: KeyedFrame
@@ -123,6 +142,10 @@ const REPLAYABLE: ReadonlySet<ClientMessage['t']> = new Set([
 ])
 // Bounded so a broker that never returns cannot grow this without limit.
 const MAX_HELD_FRAMES = 32
+
+/** CC-1728: every registration states the protocol this build speaks, whichever caller built the frame. */
+const withProtocol = (message: ClientMessage): ClientMessage =>
+  message.t === 'register' || message.t === 'readopt' ? { ...message, protocol: PROTOCOL_VERSION } : message
 
 const brokerRestartingError = (kind: ClientMessage['t']): Error =>
   new Error(
@@ -173,6 +196,12 @@ export interface BrokerClientOptions {
    * it on the next connect attempt would make "stop" mean nothing.
    */
   autoStart?: boolean
+  /**
+   * BS-48: with `autoStart: false`, a session client whose reconnect after a drop fails keeps
+   * waiting for the broker (capped backoff, no limit) and re-registers when it answers, instead
+   * of staying offline. A one-shot CLI client leaves it off and fails fast.
+   */
+  awaitBroker?: boolean
   /** CC-1059: the broker asked the agent `agentId` to end, because it was retired on another host. */
   onEndSelf?: (agentId: string, reason: string) => void
   /** Where `AGENT_CHAT_AGENT_ID` is read for the `hello`; defaults to `process.env`. */
@@ -191,6 +220,8 @@ export class BrokerClient {
   private connecting: Promise<void> | null = null
   /** Guards against concurrent CC-83 recoveries racing for the same name. */
   private reregistering = false
+  /** CC-1728: the broker's refusal of this build, kept until a registration succeeds. */
+  private skew: string | undefined
   /** True between a drop and the reconnect's outcome: the gap frames are held or refused in. */
   private reconnecting = false
   private held: HeldFrame[] = []
@@ -314,6 +345,13 @@ export class BrokerClient {
     }
   }
 
+  /** CC-1719: the held registration sent again on demand; undefined when this client never registered. */
+  async replayRegistration(): Promise<Extract<ServerMessage, { t: 'register_result' }> | undefined> {
+    if (this.identity === null) return undefined
+    const reply = await this.request({ t: 'register', ...this.identity }, 'register_result')
+    return reply as Extract<ServerMessage, { t: 'register_result' }>
+  }
+
   private async onDrop(): Promise<void> {
     if (this.closed || this.socket === null) return
     this.socket = null
@@ -321,6 +359,45 @@ export class BrokerClient {
     this.onDropped?.()
     if (this.closed) return
     if (await this.reconnect()) await this.replayHeld()
+    else if (this.options.awaitBroker && !this.closed) await this.awaitReturn()
+  }
+
+  /** BS-48: the forward to a remote broker went down mid-session; wait it out rather than drop off the bus. */
+  private async awaitReturn(): Promise<void> {
+    logEvent('broker_wait', {
+      pid: process.pid,
+      socket: socketPath(),
+      reason: 'connection lost, autostart off',
+    })
+    if (!(await this.waitUntilReachable())) return
+    logEvent('broker_wait_ended', { pid: process.pid })
+    await this.replayHeld()
+  }
+
+  /**
+   * BS-48: one connect attempt per backoff step, without limit, until the broker answers (true) or
+   * this client is closed (false). Never starts a broker. A caller arriving while connected returns at once.
+   */
+  waitUntilReachable(): Promise<boolean> {
+    return waitForBroker({
+      reach: async () => this.socket !== null || (await this.attachUnlessClosed()),
+      pause: wait,
+      stopped: () => this.closed,
+    })
+  }
+
+  private async attachUnlessClosed(): Promise<boolean> {
+    try {
+      const socket = await this.tryConnect()
+      if (this.closed || this.socket !== null) {
+        socket.destroy()
+        return this.socket !== null
+      }
+      this.attach(socket)
+      return true
+    } catch {
+      return false
+    }
   }
 
   private async reconnect(): Promise<boolean> {
@@ -383,15 +460,17 @@ export class BrokerClient {
     })
   }
 
-  /** Starts a broker detached, so it outlives whichever session happened to spawn it. */
+  /** Starts a broker outside this session's process tree: through the user unit, else forked detached. */
   private spawnBroker(): void {
     fs.mkdirSync(home(), { recursive: true })
-    spawn(process.execPath, [cliEntry(), 'broker'], {
-      detached: true,
-      stdio: 'ignore',
-      cwd: home(),
-      env: withoutLaunchIdentity(process.env),
-    }).unref()
+    const spawnDirect = (): void =>
+      spawn(process.execPath, [cliEntry(), 'broker'], {
+        detached: true,
+        stdio: 'ignore',
+        cwd: home(),
+        env: withoutLaunchIdentity(process.env),
+      }).unref()
+    void launchBroker(defaultLauncherDeps(spawnDirect))
   }
 
   /**
@@ -452,6 +531,15 @@ export class BrokerClient {
     }
   }
 
+  /** BS-48: a client that may not autostart says why it is offline, and that it is waiting rather than broken. */
+  private notConnectedError(): Error {
+    if (this.options.autoStart !== false) return new Error('not connected to the broker')
+    return new Error(
+      `not connected to the broker: none is listening at ${socketPath()}, and autostart is off ` +
+        '(AGENT_CHAT_NO_AUTOSTART=1 or config remoteBroker), so this client will not start one',
+    )
+  }
+
   /** Fire-and-forget: for messages the broker does not answer. */
   async send(message: ClientMessage): Promise<void> {
     if (this.reconnecting) throw brokerRestartingError(message.t)
@@ -466,7 +554,7 @@ export class BrokerClient {
     if (this.reconnecting) return this.hold(message, replyType)
     return new Promise((resolve, reject) => {
       const socket = this.socket
-      if (!socket) return reject(new Error('not connected to the broker'))
+      if (!socket) return reject(this.notConnectedError())
 
       const keyed = this.stampKey(message)
       const sentAt = Date.now()
@@ -474,19 +562,22 @@ export class BrokerClient {
       const rid = this.nextRid++
       // Cleared on reply, otherwise a resolved request would hold the event
       // loop open for the full timeout and delay short-lived CLI commands.
+      const timeoutMs = REPLY_TIMEOUT_MS[replyType] ?? REQUEST_TIMEOUT_MS
       const timer = setTimeout(() => {
         const index = queue.indexOf(waiter)
         if (index === -1) return
         queue.splice(index, 1)
         this.forgetTimedOut(rid)
+        logRequestTimeout(this.identity?.name, message.t, timeoutMs)
         reject(this.timeoutError(replyType, keyed, sentAt))
-      }, REPLY_TIMEOUT_MS[replyType] ?? REQUEST_TIMEOUT_MS)
+      }, timeoutMs)
 
       const waiter: Waiter = {
         rid,
         resolve: msg => {
           clearTimeout(timer)
           if (keyed) this.retryKeys.settled(keyed.fingerprint)
+          this.noteRegistration(msg)
           resolve(msg)
         },
         reject: err => {
@@ -496,8 +587,25 @@ export class BrokerClient {
       }
       queue.push(waiter)
       this.waiters.set(replyType, queue)
-      socket.write(encode({ ...(keyed?.frame ?? message), rid }))
+      socket.write(encode({ ...withProtocol(keyed?.frame ?? message), rid }))
     })
+  }
+
+  /**
+   * CC-1728: why the broker will not serve this build, or undefined. Logged once and
+   * stderr'd when it arrives, since a session that cannot register is a server fault.
+   */
+  protocolSkew(): string | undefined {
+    return this.skew
+  }
+
+  private noteRegistration(msg: ServerMessage): void {
+    if (msg.t !== 'register_result') return
+    if (msg.ok) this.skew = undefined
+    if (msg.code !== PROTOCOL_TOO_OLD || msg.reason === undefined || msg.reason === this.skew) return
+    this.skew = msg.reason
+    logEvent('protocol_skew', { pid: process.pid, reason: msg.reason })
+    process.stderr.write(`agent-chat: ${msg.reason}\n`)
   }
 
   /** CC-1454: a `send` or `resume` the caller left unkeyed gets a key, reused if an identical one timed out. */

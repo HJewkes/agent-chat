@@ -52,7 +52,8 @@ import {
 } from './teleport-appendix.js'
 import { successorProvenance } from './spawn-provenance.js'
 import type { AccountTarget } from './account-move.js'
-import { childConfigDir } from './config-dir.js'
+import { childConfigDir, launchAccount } from './config-dir.js'
+import { machineLeastUsedDir, successorAccount, type SuccessorAccount } from './least-used-seat.js'
 import {
   ACCOUNT_MOVE_PREAMBLE,
   accountLabel,
@@ -527,6 +528,8 @@ interface Pending {
   account?: PendingMove
   /** CC-1646: the launcher's landing dir, when the predecessor's cwd is missing on its machine. */
   landedCwd?: string
+  /** CC-894: a `least-used` seat's successor starts on this account rather than its predecessor's. */
+  leastUsed?: SuccessorAccount
 }
 
 interface ProbePaths {
@@ -607,6 +610,8 @@ const TELEPORT_SHEPHERD_MS = 5_000
 export interface SeatHandoffDeps extends SeatTeleportDeps {
   /** TP-1600 e: where a seat successor's state section is read from; unset reads the broker's own. */
   stateSources?: (seat: string, shepherd: SeatTeleportDeps['shepherd']) => SeatStateSources
+  /** CC-894: the least-used account a declaring seat's successor starts on; unset reads this machine's. */
+  leastUsedDir?: (preferDir: string | undefined) => string | undefined
 }
 
 export const defaultSeatTeleportDeps = (): SeatHandoffDeps => ({
@@ -689,6 +694,10 @@ export class Teleport {
     if (move !== undefined && 'reason' in move) return refused(subject, 'account', move.reason)
 
     const remote = onAnotherHost(subject)
+    const leastUsed =
+      move === undefined && !remote && route.site !== 'launcher'
+        ? this.leastUsedSuccessor(subject.name, configDir)
+        : undefined
     const config = teleportConfig({
       identity,
       subject,
@@ -700,7 +709,10 @@ export class Teleport {
       loadProfile: name => this.host.loadProfile(name, req.account?.by ?? subject.name),
     })
     if ('error' in config) return refused(subject, 'config', config.error)
-    const placed = await this.blockerAt(route, config.surface, { cwd: route.cwd ?? subject.cwd, configDir })
+    const placed = await this.blockerAt(route, config.surface, {
+      cwd: route.cwd ?? subject.cwd,
+      configDir: leastUsed?.dir ?? configDir,
+    })
     if ('reason' in placed) return this.cannotComplete(subject, placed.reason)
     const landed = placed.cwd === subject.cwd ? undefined : placed.cwd
     const gone = route.site === 'launcher' ? this.goneDuringCheck(subject) : undefined
@@ -726,7 +738,7 @@ export class Teleport {
         successor: descendantId,
         ...(req.reason === undefined ? {} : { reason: req.reason }),
         ...(restated.length === 0 ? {} : { questions: restated.join(',') }),
-        ...(move === undefined ? {} : { account_to: move.to.dir }),
+        ...(move === undefined ? {} : { account_to: move.to.dir, account_by: move.by }),
         ...(landed === undefined ? {} : landedMeta(subject.cwd, landed, route.cwd !== undefined)),
       },
     })
@@ -760,6 +772,7 @@ export class Teleport {
       ...(req.reason === undefined ? {} : { reason: req.reason }),
       ...(move === undefined ? {} : { account: move }),
       ...(landed === undefined ? {} : { landedCwd: landed }),
+      ...(leastUsed === undefined ? {} : { leastUsed }),
     }
     this.pending.set(subject.agentId, entry)
     if (landed !== undefined)
@@ -771,6 +784,7 @@ export class Teleport {
       name: subject.name,
       from: subject.agentId,
       to: descendantId,
+      ...(move === undefined ? {} : { account_by: move.by }),
       ...(req.reason === undefined ? {} : { reason: req.reason }),
     })
 
@@ -1430,8 +1444,9 @@ export class Teleport {
     if (launch.successorFirst === true) return this.awaitRemoteSuccessor(entry, input)
     // CC-913: written once the predecessor is gone, not at the report: until its own connection
     // drops it may still be kept (`landFailed`), and a stand-down row reads as superseded for good.
-    await this.waitForNameFree(subject.name)
+    const freed = await this.waitForNameFree(subject.name)
     if (entry.landFailed === true) return void this.pending.delete(subject.agentId)
+    if (!freed) return this.nameHeld(entry, input)
     this.core.append({ kind: 'agent_stood_down', actor: subject.name, ref: subject.agentId })
     this.core.append({
       kind: 'agent_retired',
@@ -1442,6 +1457,21 @@ export class Teleport {
     })
     this.pending.delete(subject.agentId)
     this.completed(entry, { remote: true })
+  }
+
+  /**
+   * CC-1720: the predecessor's connection outlived the name wait, so it is still running and its
+   * successor never attached. Retiring it here lost an agent; it keeps its seat as on `landFailed`,
+   * and the closed landing refuses the helper's late report.
+   */
+  private nameHeld(entry: Pending, input: RelaunchInput): void {
+    this.closeLanding(entry.descendantId)
+    const waited = NAME_FREE_TIMEOUT_MS / 1000
+    this.keepPredecessor(
+      entry,
+      input,
+      `its connection was still open ${waited}s after the successor was armed`,
+    )
   }
 
   /**
@@ -1587,10 +1617,8 @@ export class Teleport {
     const { subject } = entry
     const previous = this.core.agents.spawnMeta(subject.agentId)
     const generation = Number.parseInt(previous.generation ?? '1', 10)
-    const { configDir, unset } =
-      resume === undefined
-        ? this.configDirOf(subject)
-        : { configDir: childConfigDir(resume.target), unset: resume.target.unset === true }
+    const { configDir, unset } = this.successorDir(entry, resume)
+    const accountFrom = resume?.movedFrom?.dir ?? entry.leastUsed?.from
     // CC-951: a remote predecessor's pane is on its own host, so a successor launched here opens fresh.
     const anchor = landsBesidePredecessor(entry) ? subject.anchor : undefined
     const subscriptions = carriedSubscriptions(subject.subscriptions)
@@ -1616,7 +1644,8 @@ export class Teleport {
         generation: String((Number.isFinite(generation) ? generation : 1) + 1),
         // CC-915: the session-origin reader sees only this row, and the successor keeps the tree and task.
         ...successorProvenance(this.core.agents.get(subject.agentId)),
-        ...(resume?.movedFrom === undefined ? {} : { account_from: resume.movedFrom.dir }),
+        // CC-892 d: `account_from` makes the seat file follow the successor's account.
+        ...(accountFrom === undefined ? {} : { account_from: accountFrom }),
       },
       ...(resume === undefined ? {} : { resumeSession: resume.sessionId }),
       ...(configDir ? { configDir } : {}),
@@ -1631,6 +1660,23 @@ export class Teleport {
       ...(entry.inherited === undefined ? {} : { inherited: entry.inherited }),
       ...(entry.inherited === undefined ? {} : { inheritedFrom: subject.agentId }),
     }
+  }
+
+  /** An account move resumes on its target, a `least-used` seat on its pick, every other successor where it was. */
+  private successorDir(entry: Pending, resume?: ResumeOn): { configDir: string | undefined; unset: boolean } {
+    if (resume !== undefined)
+      return { configDir: childConfigDir(resume.target), unset: resume.target.unset === true }
+    if (entry.leastUsed !== undefined) {
+      const account = launchAccount(entry.leastUsed.dir)
+      return { configDir: childConfigDir(account), unset: account.unset === true }
+    }
+    return this.configDirOf(entry.subject)
+  }
+
+  /** CC-894: read at teleport time, so the successor starts wherever usage is lowest then. */
+  private leastUsedSuccessor(name: string, configDir: string | undefined): SuccessorAccount | undefined {
+    const seatFile = readSeatFile(this.seatTeleport.autonomyRoot, name)
+    return successorAccount(seatFile, configDir, this.seatTeleport.leastUsedDir ?? machineLeastUsedDir)
   }
 
   /**
@@ -1732,16 +1778,17 @@ export class Teleport {
    * Registration is what holds a name, and the descendant registers under the
    * predecessor's own name. Racing that would hit the same-agentId takeover path
    * or a flat "held by another session" — so this waits for presence to end
-   * rather than assuming a signal is instant. Timing out is not fatal: the
-   * launch proceeds and the descendant's own registration reports the collision.
+   * rather than assuming a signal is instant. False once it timed out; each
+   * caller decides whether a predecessor still connected keeps its seat.
    */
-  private async waitForNameFree(name: string): Promise<void> {
+  private async waitForNameFree(name: string): Promise<boolean> {
     const deadline = Date.now() + NAME_FREE_TIMEOUT_MS
     while (Date.now() < deadline) {
-      if (this.core.registry.connFor(name) === undefined) return
+      if (this.core.registry.connFor(name) === undefined) return true
       await sleep(NAME_FREE_POLL_MS)
     }
     logEvent('teleport_name_held', { name, waitedMs: NAME_FREE_TIMEOUT_MS })
+    return false
   }
 
   /** CC-402: a command typed while the predecessor still owns the pane is swallowed, so wait for its pid to exit. */

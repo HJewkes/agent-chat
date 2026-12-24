@@ -147,7 +147,13 @@ import {
 import { activeWorkRoot, resolveSpawnBriefing, type BriefingResult } from './active-work.js'
 import { withLinkedDirs } from './linked-dirs.js'
 import { crossingBriefPaths } from './brief-paths.js'
-import { childConfigDir, defaultConfigDir, resolveConfigDir, type ConfigDirResolution } from './config-dir.js'
+import {
+  childConfigDir,
+  defaultConfigDir,
+  launchAccount,
+  resolveConfigDir,
+  type ConfigDirResolution,
+} from './config-dir.js'
 import { pickAccount, rotationText, type RotationConfig, type RotationRecord } from './account-rotation.js'
 import { chooseAccount, LEAST_USED, remoteAccountDir, type AccountChoice } from './account-request.js'
 import type { AccountUsage } from './account-budget.js'
@@ -163,7 +169,7 @@ import {
   identityBlocker,
   identityTranscript,
   missingAgent,
-  RESUMED_BRIEF,
+  resumedBrief,
   resumeBlocker,
   retiredWorktree,
   type TranscriptVerdict,
@@ -214,13 +220,24 @@ import {
   startFootprintSampling,
 } from './agent-footprint.js'
 import { CostTable, exitFootprints } from './agent-cost.js'
+import {
+  CRASH_LOOP,
+  CRASH_LOOP_REFUSAL,
+  crashLoopNotice,
+  crashLoopRefusal,
+  crashStreak,
+  isAutomaticRelaunch,
+  stderrTail,
+  type CrashLoopLimits,
+} from './crash-loop.js'
 import { canonicalRootOf, gitRootOf, isTrusted, trustGap } from './trust.js'
 import { launchedByBroker, stoppedAt } from './identity.js'
 import { inheritedProfile } from './teleport-config.js'
-import { agentDir, cliEntry, gitHooksDir, home, profilesDir } from '../paths.js'
+import { agentDir, cliEntry, gitHooksDir, home, operatorHoldPath, profilesDir } from '../paths.js'
+import { laneHoldRefusal } from './seats/lane-hold.js'
 import { logEvent } from '../broker/log.js'
 import { DrainState } from '../broker/drain.js'
-import { resolveCoordinatorGrantableTools, resolveProfileDriftMode } from '../config.js'
+import { resolveCoordinatorGrantableTools, resolveCrashLoop, resolveProfileDriftMode } from '../config.js'
 import { knownMachineAliases } from './machine-registry.js'
 import { ProfileBaseline, type ProfileDriftMode } from './profile-baseline.js'
 import { runHooks, type HookEvent, type HookSpawnFn } from './hooks.js'
@@ -858,6 +875,7 @@ export type SpawnRefusalCode =
   | 'surface_refused'
   | 'spawn_rate_limit'
   | AdmissionRefusalCode
+  | typeof CRASH_LOOP_REFUSAL
   | 'broker_draining'
   | typeof ACCOUNT_EXHAUSTED
   | MachineRefusalCode
@@ -916,19 +934,15 @@ type SpawnProfile = { name: string; model: string }
 /** The default account runs with the variable unset (CC-200), as a spawner on it would leave its child. */
 const pickedAccount =
   (source: 'pool' | 'rotation') =>
-  (dir: string): Account => ({
-    dir,
-    source,
-    ...(path.resolve(dir) === defaultConfigDir() ? { unset: true as const } : {}),
-  })
+  (dir: string): Account => ({ ...launchAccount(dir), source })
 const poolAccount = pickedAccount('pool')
 const rotationAccount = pickedAccount('rotation')
 
 /** TP-4214: a requested account that lands on the default one runs it unset too, as a pick would. */
 const requestedBilling = (account: Account, choice: string): Account => ({
   ...account,
+  ...launchAccount(account.dir),
   choice,
-  ...(path.resolve(account.dir) === defaultConfigDir() ? { unset: true as const } : {}),
 })
 
 /**
@@ -983,7 +997,7 @@ export type ParkRequest = Pick<ResumeRequest, 'requestedBy' | 'requesterAgentId'
 
 export interface ResumeRequest {
   surface?: SurfaceName
-  /** The turn a headless resume starts on; {@link RESUMED_BRIEF} when absent. */
+  /** The turn a headless resume starts on; {@link resumedBrief} supplies the default when absent. */
   message?: string
   /** CC-203: who asked for the wake, when it was not the human; written to `agent_resumed` meta. */
   source?: WakeSource
@@ -1039,6 +1053,8 @@ export interface SupervisorOptions {
   semaphore?: Semaphore
   /** CC-1671 S3: the per-requester burst guard, which any spawn's slot frees at register or exit. */
   spawnSlots?: SpawnSlots
+  /** CC-1671 S4: read at each exit; defaults to config. */
+  crashLoop?: () => CrashLoopLimits
   /** CC-1671 S3: absent turns predicted-cost admission off, as in tests that do not exercise it. */
   predictedCost?: PredictedCostReaders
   /** CC-1671: reads each live agent's process tree; only `startFootprintSampling` ticks it. */
@@ -1405,6 +1421,7 @@ export class Supervisor implements TeleportHost {
   private readonly semaphore: Semaphore
   private readonly spawnSlots: SpawnSlots
   private readonly predictedCost: PredictedCostReaders | undefined
+  private readonly crashLoop: () => CrashLoopLimits
   private readonly footprint: FootprintSampler
   private stopFootprint: (() => void) | undefined
   private stopMergedRetire: (() => void) | undefined
@@ -1469,6 +1486,7 @@ export class Supervisor implements TeleportHost {
     this.semaphore = options.semaphore ?? new Semaphore()
     this.spawnSlots = options.spawnSlots ?? new SpawnSlots()
     this.predictedCost = options.predictedCost
+    this.crashLoop = options.crashLoop ?? resolveCrashLoop
     this.footprint = options.footprint ?? new FootprintSampler()
     this.settleMs = options.settleMs ?? SETTLE_MS
     this.attachMs = options.attachMs ?? ATTACH_TIMEOUT_MS
@@ -1692,14 +1710,15 @@ export class Supervisor implements TeleportHost {
 
   /** CC-488: a `live` row is resumable only when no connection, launcher or session holds it; records the exit if so. */
   private async staleLiveRefusal(identity: AgentIdentity): Promise<string | undefined> {
+    const holder = `(agent ${identity.agentId})`
     if (this.core.registry.connFor(identity.name) !== undefined || this.live.has(identity.agentId))
-      return `${identity.name} is already live; message it instead`
+      return `${identity.name} is already live; message it instead ${holder}`
     const running = await this.launcherRunning(identity.agentId)
-    if (running === true) return `${identity.name} is already live: its run-agent is still running`
+    if (running === true) return `${identity.name} is already live: its run-agent is still running ${holder}`
     if (running === undefined)
-      return `${identity.name} is marked live and the process table could not be read, so it is not resumed`
+      return `${identity.name} is marked live and the process table could not be read, so it is not resumed ${holder}`
     const liveness = agentLiveness(identity, this.processProbe)
-    if (!liveness.dead) return `${identity.name} is already live: ${liveness.reason}`
+    if (!liveness.dead) return `${identity.name} is already live: ${liveness.reason} ${holder}`
     this.recordInferredExit(
       identity,
       liveness,
@@ -1791,6 +1810,7 @@ export class Supervisor implements TeleportHost {
     // the exact distinction this task exists to draw. Deriving it from the log
     // makes whichever listener arrives first produce the same terminal state.
     const failed = outcome.failed ?? this.unattachedExit(entry.name, agentId, outcome)
+    const crash = this.crashAtExit(entry, outcome, failed !== undefined)
 
     this.core.append({
       kind: 'agent_exited',
@@ -1803,13 +1823,18 @@ export class Supervisor implements TeleportHost {
         ...(outcome.inferred ? { inferred: 'true' } : {}),
         ...(failed === undefined ? {} : { failed: 'true' }),
         ...footprintMeta(this.footprint.take(agentId)),
+        ...crash.meta,
       },
     })
+    if (crash.looped) this.noticeCrashLoop(agentId)
     logEvent('agent_exited', { agentId, name: entry.name, code: outcome.code, inferred: outcome.inferred })
     if (entry.cancelReason !== MODE_SWITCH && entry.cancelReason !== IDLE_PRINT_WAKE)
       await this.reportReviewerTree(entry)
     const resumeOn =
-      failed === undefined && entry.cancelReason === undefined && entry.handle.surface === 'headless'
+      failed === undefined &&
+      entry.cancelReason === undefined &&
+      entry.handle.surface === 'headless' &&
+      !crash.looped
         ? this.reportIfUnreported(agentId, entry.name)
         : undefined
     this.shadow.finish(entry.executionId, exitTerminal(outcome, failed, entry.cancelReason))
@@ -1840,6 +1865,51 @@ export class Supervisor implements TeleportHost {
     }
     if (resumeOn !== undefined) await this.resumeForBackground(agentId, entry.name, resumeOn)
     if (entry.cancelReason === IDLE_PRINT_WAKE) await this.resumeIdlePrint(agentId, entry.name)
+  }
+
+  /** CC-1671 S4: this exit's place in the identity's run of crashes at launch, as `agent_exited` meta. */
+  private crashAtExit(
+    entry: Live,
+    outcome: { code: number | null; signal: string | null; inferred?: boolean },
+    failed: boolean,
+  ): { meta: Record<string, string>; looped: boolean } {
+    const identity = this.core.agents.get(entry.agentId)
+    if (identity === undefined) return { meta: {}, looped: false }
+    const { streak, looped } = crashStreak(
+      {
+        ...outcome,
+        failed,
+        cancelled: entry.cancelReason !== undefined,
+        ranMs: Date.now() - this.core.runStartedAt(identity),
+        priorStreak: identity.crashStreak ?? 0,
+      },
+      this.crashLoop(),
+    )
+    if (streak === 0) return { meta: {}, looped: false }
+    const tail = looped ? stderrTail(readOutputTail(agentDir(entry.agentId))) : undefined
+    const meta = {
+      crash_streak: String(streak),
+      ...(looped ? { crash_loop: 'true' } : {}),
+      ...(tail === undefined ? {} : { stderr_tail: tail }),
+    }
+    return { meta, looped }
+  }
+
+  /** CC-1671 S4: said once, when the mark lands; a refused relaunch after it is silent to the spawner. */
+  private noticeCrashLoop(agentId: string): void {
+    const identity = this.core.agents.get(agentId)
+    if (identity?.crashLoop === undefined) return
+    const { name, spawnedBy: spawner } = identity
+    const body = crashLoopNotice(name, identity.crashLoop)
+    const { msgId } = this.core.append({
+      kind: spawner === HUMAN ? 'notice' : 'message',
+      actor: 'agent-chat',
+      target: spawner,
+      body,
+      meta: { event: CRASH_LOOP, agent: name, agent_id: agentId },
+    })
+    this.core.deliverTo(spawner, { msgId, from: 'agent-chat', text: body, at: Date.now(), event: CRASH_LOOP })
+    logEvent(CRASH_LOOP, { agentId, name, spawner, count: identity.crashLoop.count })
   }
 
   /** CC-763: never rejects; anything that goes wrong gathering the facts leaves the legacy fields. */
@@ -1879,7 +1949,7 @@ export class Supervisor implements TeleportHost {
     const identity = this.core.agents.get(agentId)
     if (identity === undefined) return undefined
     const recipients = reportRecipients(identity.spawnedBy)
-    if (this.core.events.hasStatusReport(name, recipients, this.core.runStartedAt(identity))) return undefined
+    if (this.core.events.hasReportMarker(name, recipients, this.core.runStartedAt(identity))) return undefined
     const tail = readExitTail(identity.sessionId ? identityTranscript(identity).path : undefined)
     const decision = backgroundResumeDecision({
       pendingBackground: tail.pendingBackground,
@@ -2127,6 +2197,7 @@ export class Supervisor implements TeleportHost {
             | 'spawn_rate_limit'
             | MachineRefusalCode
             | AdmissionRefusalCode
+            | typeof CRASH_LOOP_REFUSAL
             | SeatBudgetRefusalCode
             | typeof REVIEWER_ACCOUNT_LIMIT
             | typeof ACCOUNT_EXHAUSTED
@@ -2929,6 +3000,10 @@ export class Supervisor implements TeleportHost {
       const { reason, ...cause } = drained
       return this.refuse(req, reason, cause)
     }
+    const laneHeld = this.laneHoldRefusal(req.requestedBy)
+    if (laneHeld) return this.refuse(req, laneHeld)
+    const crashLooping = this.lineageCrashRefusal(req)
+    if (crashLooping) return this.refuse(req, crashLooping, { code: CRASH_LOOP_REFUSAL, retryable: false })
     const rateLimited = this.rateRefusal(req)
     if (rateLimited) return rateLimited
 
@@ -3451,6 +3526,7 @@ export class Supervisor implements TeleportHost {
         // injected block, so a reader can find the assignment without matching
         // this module's heading strings.
         ...(briefing ? { briefing: briefing.slug, briefing_chars: String(briefing.text.length) } : {}),
+        ...this.inheritedCrashStreak(req),
         parent: req.parentAgentId ?? '',
         profile: profile.name,
         model: profile.model,
@@ -3655,7 +3731,28 @@ export class Supervisor implements TeleportHost {
     outcome: { code: number | null; inferred?: boolean },
   ): string | undefined {
     if (outcome.inferred === true || this.hasAttached(agentId)) return undefined
+    if (this.ranUnattached(agentId, outcome.code)) return undefined
     return `${name} was launched but never registered: claude exited before registering (exit code ${outcome.code ?? 'unknown'})`
+  }
+
+  /**
+   * CC-1718: a clean exit after writing this run's transcript is a run that
+   * happened, even with no attach row. Under broker load the child's register
+   * frames can all time out and its `registered` row land after its exit, so
+   * the attach log alone called a finished worker (one with a valid verdict)
+   * a failed spawn.
+   */
+  private ranUnattached(agentId: string, code: number | null): boolean {
+    if (code !== 0) return false
+    const identity = this.core.agents.get(agentId)
+    if (!identity?.sessionId) return false
+    const transcript = identityTranscript(identity)
+    if (!transcript.found) return false
+    try {
+      return fs.statSync(transcript.path).mtimeMs >= this.core.runStartedAt(identity)
+    } catch {
+      return false
+    }
   }
 
   /**
@@ -3679,6 +3776,10 @@ export class Supervisor implements TeleportHost {
 
     const outcome = await this.awaitAttach(agentId, handle)
     if (outcome.kind === 'attached') return { kind: 'attached' }
+    if (outcome.kind === 'exited' && this.ranUnattached(agentId, outcome.code)) {
+      logEvent('agent_ran_unattached', { agentId, code: outcome.code })
+      return { kind: 'attached' }
+    }
     if (outcome.kind === 'exited') {
       const cause = `claude exited before registering (exit code ${outcome.code ?? 'unknown'})`
       const output = readOutputTail(agentDir(agentId))
@@ -4748,8 +4849,12 @@ export class Supervisor implements TeleportHost {
     await this.parkSettled(this.core.agents.byName(name)?.cwd)
     const drained = this.drainRefusal()
     if (drained) return { ok: false, ...drained }
+    const laneHeld = this.laneHoldRefusal(req.requestedBy ?? HUMAN)
+    if (laneHeld) return { ok: false, reason: laneHeld }
     const identity = this.core.agents.byName(name)
     if (!identity) return { ok: false, reason: this.missingReason(name) }
+    const crashLooping = crashLoopRefusal(identity, req)
+    if (crashLooping) return { ok: false, reason: crashLooping, code: CRASH_LOOP_REFUSAL, retryable: false }
     const refused =
       this.checkResumer(identity, req) ??
       this.supersededRefusal(identity) ??
@@ -4997,6 +5102,7 @@ export class Supervisor implements TeleportHost {
         ...(req.source === undefined ? {} : { source: req.source }),
         ...(req.cause === undefined ? {} : { cause: req.cause }),
         ...launchMeta(req),
+        ...this.crashClearedMeta(agent, req),
       },
     })
     const answer = await spawn(host, launch, HOST_RESUME_TIMEOUT_MS)
@@ -5120,6 +5226,25 @@ export class Supervisor implements TeleportHost {
   }
 
   /** The launch half of `resume`. Isolation is reused, never reallocated, so a worktree agent lands back in its own. */
+  /** CC-1671 S4: a resume by hand is the one row that clears a mark or a streak. */
+  private crashClearedMeta(agent: AgentIdentity, req: ResumeRequest): Record<string, string> {
+    if (agent.crashStreak === undefined || isAutomaticRelaunch(req)) return {}
+    return { crash_cleared: 'true' }
+  }
+
+  /** CC-1671 S4: a seat relaunch mints a new id, so the identity it replaces is the one to read. */
+  private lineageCrashRefusal(req: SpawnRequest): string | undefined {
+    const replaced = req.lineageFrom === undefined ? undefined : this.core.agents.get(req.lineageFrom)
+    return replaced === undefined ? undefined : crashLoopRefusal(replaced, req)
+  }
+
+  /** CC-1671 S4: an automated relaunch under a new id carries on its predecessor's count. */
+  private inheritedCrashStreak(req: SpawnRequest): Record<string, string> {
+    const streak =
+      req.lineageFrom === undefined ? undefined : this.core.agents.get(req.lineageFrom)?.crashStreak
+    return streak === undefined || !isAutomaticRelaunch(req) ? {} : { crash_streak: String(streak) }
+  }
+
   private async relaunchResumed(
     agent: AgentIdentity,
     profile: AgentProfile,
@@ -5139,7 +5264,7 @@ export class Supervisor implements TeleportHost {
       name: agent.name,
       profile,
       adopted: agent.origin === 'adopted',
-      brief: req.message ?? RESUMED_BRIEF,
+      brief: resumedBrief(req.message, reattached),
       cwd: allocation.cwd,
       cwdHoldsUserSettings: cwdHoldsUserSettings(allocation.cwd, agent.configDir),
       surface,
@@ -5175,6 +5300,7 @@ export class Supervisor implements TeleportHost {
         ...(req.source === undefined ? {} : { source: req.source }),
         ...(req.cause === undefined ? {} : { cause: req.cause }),
         ...launchMeta(req),
+        ...this.crashClearedMeta(agent, req),
         ...(humanProof ? { [INTEGRITY_CLEARED]: HUMAN } : {}),
         // CC-915: a re-created worktree may sit on a fresh branch cut from a newer base.
         ...provenance,
@@ -6016,6 +6142,17 @@ export class Supervisor implements TeleportHost {
 
   draining(now = Date.now()): { until: number } | undefined {
     return this.drainState.active(now)
+  }
+
+  /** CC-1692: the stop file's lane hold, read per call, so a hold and a lift act without a broker restart. */
+  private laneHoldRefusal(requester: string): string | undefined {
+    let text: string | undefined
+    try {
+      text = fs.readFileSync(operatorHoldPath(), 'utf8')
+    } catch {
+      return undefined
+    }
+    return laneHoldRefusal(text, Date.now(), requester, name => this.core.agents.byName(name)?.spawnedBy)
   }
 
   private drainRefusal():

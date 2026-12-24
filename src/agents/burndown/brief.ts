@@ -6,7 +6,7 @@
  */
 
 import { PROBE_SANDBOX_RULE } from '../return-contract-blocks.js'
-import { MAX_SLICE_POINTS } from './slice-lint.js'
+import { MAX_SLICE_LINES, MAX_SLICE_POINTS } from './slice-lint.js'
 import { shepherdTarget, targetRef } from './shepherd.js'
 import type { StallCode } from './stall-code.js'
 
@@ -204,9 +204,9 @@ function reportContract(reportTo: string, lines: string): string {
 const WORKER_REPORT = '`Status: DONE | DONE_WITH_CONCERNS | BLOCKED | NEEDS_CONTEXT`, then `PR: <url>`'
 
 const MACHINE_RULE =
-  'Machine rule, over any verify steps above: run named tests and the scoped pre-push checks above only, as ' +
-  "`timeout 300 npx vitest run <files> --testTimeout=20000` (or the repo's equivalent); " +
-  "never the full suite, `npm run verify` or the repo's whole verify chain, and never `run_in_background`."
+  "Machine rule, over any verify steps above: run the scoped pre-push checks above and the repo's `test:affected` script, or named test files as " +
+  "`timeout 300 npx vitest run <files> --testTimeout=20000` (or the repo's equivalent), only; " +
+  "never the bare full suite, `npm run verify` or the repo's whole verify chain, and never `run_in_background`."
 
 /** A slice registers with `--slice` so its merge notes the task instead of closing it. */
 function shepherdStep(t: TaskBrief): string {
@@ -267,7 +267,7 @@ function workerScope(t: TaskBrief): string {
  * and CC-1303 the planner budget by 50 for that sentence's 34-byte slice form.
  */
 export const WORKER_BRIEF_MAX_BYTES = 13_200
-export const PLANNER_BRIEF_MAX_BYTES = 11_850
+export const PLANNER_BRIEF_MAX_BYTES = 12_500
 export const REVIEWER_BRIEF_MAX_BYTES = 2_750
 
 export function workerBrief(t: TaskBrief): string {
@@ -282,7 +282,7 @@ export function workerBrief(t: TaskBrief): string {
 }
 
 const SLICES_EXAMPLE =
-  '[{ "n": "a", "title": "...", "points": 2, "doneWhen": "...", "dependsOn": [], "owns": ["src/..."], "contracts": [{ "scope": "...", "op": "extend" }] }]'
+  '[{ "n": "a", "title": "...", "points": 2, "est_lines": 250, "doneWhen": "...", "dependsOn": [], "owns": ["src/..."], "contracts": [{ "scope": "...", "op": "extend" }] }]'
 
 const PLAN_PARTS = [
   '0. Inventory, before any design: for each need, the existing unit it reuses or the gap and its task id; for every model or tool call, the runtime path, credential and smoke check.',
@@ -294,11 +294,20 @@ const PLAN_PARTS = [
   '6. Ordered dispatch: sequential and parallel slices, with overlapping files named.',
 ].join('\n')
 
+function forecastRequirement(taskId: string): string {
+  return (
+    `Before part 1, run \`titan-miner throughput forecast --parent ${taskId} --json\` and quote its p50 and p80 implementer agent-hours and USD in the plan. ` +
+    'If the command fails or the parent has no history, write "no forecast" instead of guessing.'
+  )
+}
+
 function slicesRequirement(): string {
   return (
     'The plan must also hold one fenced block tagged `burndown-slices` with a JSON array, one entry per slice ' +
     `from part 3, shaped like ${SLICES_EXAMPLE}. Each slice is at most ${MAX_SLICE_POINTS} points, has a doneWhen, owns at least one file, ` +
     'and depends only on slices in the block, without cycles. ' +
+    `Every slice sets \`est_lines\`, its estimated changed lines counted as the review panel counts them (test sidecars and changesets included); the lint refuses a slice over ${MAX_SLICE_LINES} lines or without one. ` +
+    'Pre-split a larger slice into (a) a pure module on main and (b) the wiring, stacked on (a). ' +
     'A slice whose owns share no file with a slice it depends on must say why in `dependsWhy`; otherwise leave `dependsOn` empty, so independent slices dispatch in parallel. ' +
     'A slice sharing a file with an open PR or dispatched slice on other lines may list it in `overlapsAccepted` as { pr or task+slice, path, why }, ' +
     'path an exact owns entry; any other overlap refuses. ' +
@@ -324,6 +333,7 @@ export function plannerBrief(t: TaskBrief): string {
     taskContext(t),
     '## The plan file contains',
     PLAN_PARTS,
+    forecastRequirement(t.taskId),
     slicesRequirement(),
     '## Constraints',
     UNATTENDED,
@@ -350,6 +360,7 @@ export function briefWriterBrief(t: TaskBrief): string {
     taskContext(t),
     '## The plan file contains',
     PLAN_PARTS,
+    forecastRequirement(t.taskId),
     slicesRequirement(),
     '## Constraints',
     UNATTENDED,

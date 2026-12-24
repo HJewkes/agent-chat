@@ -15,6 +15,7 @@ import { agentRetire } from './verbs/agent-retire.js'
 import { agentPark } from './verbs/agent-park.js'
 import { agentResume } from './verbs/agent-resume.js'
 import { agentMoveAccount } from './verbs/agent-move-account.js'
+import { accountsGuardVerb } from './verbs/accounts-guard.js'
 import { agentSurfaceVerb } from './verbs/agent-surface.js'
 import { agentWorktreesVerb } from './verbs/agent-worktrees.js'
 import { answersVerb } from './verbs/answers.js'
@@ -59,6 +60,7 @@ import { addLifecycleCommands } from './lifecycle.js'
 import * as service from './service.js'
 import { unknownCommand } from './unknown-command.js'
 import { watch, type WatchOptions } from './watch.js'
+import { heartbeatGateVerb } from './verbs/heartbeat-gate.js'
 
 const HUMAN = 'Human commands:'
 const AGENTS = 'Agent commands:'
@@ -184,6 +186,12 @@ function addAgentCommands(program: Command): void {
     .option('--once', 'print what is waiting and exit, instead of following')
     .action((name: string, options: WatchOptions) => watch(name, options))
 
+  const heartbeat = program
+    .command('heartbeat')
+    .description('model-free wakes for a Monitor')
+    .helpGroup(AGENTS)
+  addVerb(heartbeat, heartbeatGateVerb)
+
   const agent = program.command('agent').description('durable agents').helpGroup(AGENTS)
 
   agent
@@ -255,6 +263,9 @@ function addAgentCommands(program: Command): void {
   addVerb(agent, agentWorktreesVerb)
   addVerb(agent, agentSurfaceVerb)
   addVerb(agent, agentBudgetVerb)
+
+  const accounts = program.command('accounts').description('account placement for seats').helpGroup(AGENTS)
+  addVerb(accounts, accountsGuardVerb)
 
   const teleport = program.command('teleport').description('teleport control').helpGroup(AGENTS)
   addVerb(teleport, teleportAbortVerb)

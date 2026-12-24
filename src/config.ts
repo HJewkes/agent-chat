@@ -2,6 +2,13 @@ import fs from 'node:fs'
 import { logEvent } from './broker/log.js'
 import { DEFAULT_SLOTS } from './agents/semaphore.js'
 import { configPath } from './paths.js'
+import { parseClaimWake, type ClaimWakeConfig } from './broker/claim-wake.js'
+import { DEFAULT_HELD_RELAY, parseHeldRelay, type HeldRelayConfig } from './agents/seats/held-relay.js'
+import {
+  DEFAULT_DETACHED_ALERT,
+  parseDetachedAlert,
+  type DetachedAlertConfig,
+} from './agents/seats/detached-alert.js'
 import {
   DEFAULT_MACHINE_CPU_PRESSURE_PERCENT,
   DEFAULT_MACHINE_DISK_BYTES_PERCENT,
@@ -39,6 +46,11 @@ import {
 } from './agents/process-guard.js'
 import { PROFILE_DRIFT_MODES, type ProfileDriftMode } from './agents/profile-baseline.js'
 import { DEFAULT_ROTATION, type RotationConfig } from './agents/account-rotation.js'
+import {
+  DEFAULT_CRASH_LOOP_LAUNCHES,
+  DEFAULT_CRASH_LOOP_SECONDS,
+  type CrashLoopLimits,
+} from './agents/crash-loop.js'
 
 export interface AgentChatConfig {
   /** Path to a coordinator document; its `state_dir` relocates the autonomy root. */
@@ -50,6 +62,7 @@ export interface AgentChatConfig {
   contextHints?: unknown
   parkAdvice?: unknown
   ledgerShadow?: unknown
+  heartbeatGate?: unknown
   orphanReapKill?: unknown
   poolPick?: unknown
   paceController?: unknown
@@ -58,6 +71,8 @@ export interface AgentChatConfig {
   permissionHookTimeoutSeconds?: unknown
   decider?: unknown
   noticeTtlHours?: unknown
+  /** CC-1684: `null` keeps `codex-pending/<name>` dirs for good. */
+  codexPendingTtlHours?: unknown
   ghWriteGapSeconds?: unknown
   reportBatchSeconds?: unknown
   paneColours?: unknown
@@ -73,6 +88,10 @@ export interface AgentChatConfig {
   machineStopDiskBytesPercent?: unknown
   machineStopMemoryFreePercent?: unknown
   machineStopLoad5?: unknown
+  /** CC-1671 S4: a crash this soon after launch counts; `null` turns the crash-loop stop off. */
+  crashLoopSeconds?: unknown
+  /** CC-1671 S4: crashes in a row before respawning stops; `null` turns the crash-loop stop off. */
+  crashLoopLaunches?: unknown
   machineStopSwapUsedPercent?: unknown
   machineStopPressureLevel?: unknown
   fullSuiteSlots?: unknown
@@ -90,6 +109,14 @@ export interface AgentChatConfig {
   profileDrift?: unknown
   hostProof?: unknown
   accountRotation?: unknown
+  /** TP-4867: the argv the broker runs, coalesced, when a claim ends; unset runs nothing. */
+  claimWake?: unknown
+  /** BS-48: `true` on a host whose broker lives elsewhere (reached over a forwarded socket); never autostart one. */
+  remoteBroker?: unknown
+  /** The held-message relay (`seats held-relay`); unset or invalid (logged) keeps it off. */
+  heldRelay?: unknown
+  /** OWNER-2: the detached-agent alert (watchdog notice and brief line); unset or invalid (logged) gives defaults. */
+  detachedAlert?: unknown
 }
 
 const loggedInvalid = new Set<string>()
@@ -174,6 +201,71 @@ export function resolveLedgerShadow(): boolean {
   const value = readConfig().ledgerShadow
   if (value === undefined || typeof value === 'boolean') return value !== false
   logInvalidOnce({ key: 'ledgerShadow', value, fallback: true })
+  return true
+}
+
+/** TP-4867: `claimWake` in `config.json`, read per window; unset or invalid (logged) runs nothing. */
+export function resolveClaimWake(): ClaimWakeConfig | undefined {
+  const value = readConfig().claimWake
+  if (value === undefined || value === null) return undefined
+  const parsed = parseClaimWake(value)
+  if (typeof parsed !== 'string') return parsed
+  logInvalidOnce({ key: 'claimWake', value, reason: parsed, fallback: 'off' })
+  return undefined
+}
+
+export interface HeartbeatGateConfig {
+  everyMinutes: number
+  maxQuietMinutes: number
+}
+
+export const DEFAULT_HEARTBEAT_GATE: HeartbeatGateConfig = { everyMinutes: 20, maxQuietMinutes: 120 }
+
+/** `heartbeatGate` in `config.json`: the gate verb's defaults. A key that is not a positive number is logged and defaulted. */
+export function resolveHeartbeatGate(): HeartbeatGateConfig {
+  const value = readConfig().heartbeatGate
+  if (value === undefined) return DEFAULT_HEARTBEAT_GATE
+  const raw = isObject(value) ? value : {}
+  const pick = (key: keyof HeartbeatGateConfig): number => {
+    const v = raw[key]
+    if (v === undefined) return DEFAULT_HEARTBEAT_GATE[key]
+    if (typeof v === 'number' && v > 0) return v
+    logInvalidOnce({ key: `heartbeatGate.${key}`, value: v, fallback: DEFAULT_HEARTBEAT_GATE[key] })
+    return DEFAULT_HEARTBEAT_GATE[key]
+  }
+  if (!isObject(value)) logInvalidOnce({ key: 'heartbeatGate', value, fallback: DEFAULT_HEARTBEAT_GATE })
+  return { everyMinutes: pick('everyMinutes'), maxQuietMinutes: pick('maxQuietMinutes') }
+}
+
+/** `heldRelay` in `config.json`, read per pass; unset gives the defaults, invalid (logged) gives them too. */
+export function resolveHeldRelay(): HeldRelayConfig {
+  const value = readConfig().heldRelay
+  if (value === undefined) return DEFAULT_HELD_RELAY
+  const parsed = parseHeldRelay(value)
+  if (typeof parsed !== 'string') return parsed
+  logInvalidOnce({ key: 'heldRelay', value, reason: parsed, fallback: 'defaults' })
+  return DEFAULT_HELD_RELAY
+}
+
+/** `detachedAlert` in `config.json`, read per pass and per brief; unset or invalid (logged) gives the defaults. */
+export function resolveDetachedAlert(): DetachedAlertConfig {
+  const value = readConfig().detachedAlert
+  if (value === undefined) return DEFAULT_DETACHED_ALERT
+  const parsed = parseDetachedAlert(value)
+  if (typeof parsed !== 'string') return parsed
+  logInvalidOnce({ key: 'detachedAlert', value, reason: parsed, fallback: 'defaults' })
+  return DEFAULT_DETACHED_ALERT
+}
+
+/**
+ * BS-48: whether a client may start a broker when none answers. False when `AGENT_CHAT_NO_AUTOSTART=1`
+ * or `remoteBroker` is `true`: on a host served by a broker elsewhere, a local one would split the bus.
+ */
+export function resolveAutoStart(env: NodeJS.ProcessEnv = process.env): boolean {
+  if (env.AGENT_CHAT_NO_AUTOSTART === '1') return false
+  const value = readConfig().remoteBroker
+  if (value === undefined || typeof value === 'boolean') return value !== true
+  logInvalidOnce({ key: 'remoteBroker', value, fallback: false })
   return true
 }
 
@@ -423,6 +515,15 @@ export function resolveNoticeTtlMs(): number {
   return positiveIntegerFrom('noticeTtlHours', DEFAULT_NOTICE_TTL_HOURS) * 3_600_000
 }
 
+/** How long `codex-pending/<name>` waits for its name to run again (CC-1684). */
+export const DEFAULT_CODEX_PENDING_TTL_HOURS = 336
+
+/** `codexPendingTtlHours` in `config.json`, in milliseconds; `null` turns the sweep off. Read per run. */
+export function resolveCodexPendingTtlMs(): number | null {
+  if (readConfig().codexPendingTtlHours === null) return null
+  return positiveIntegerFrom('codexPendingTtlHours', DEFAULT_CODEX_PENDING_TTL_HOURS) * 3_600_000
+}
+
 /** Minimum spacing between two `agent-chat gh-write` calls machine-wide (CC-253). */
 export const DEFAULT_GH_WRITE_GAP_S = 3
 
@@ -504,6 +605,16 @@ function headroomLimitsFrom(config: AgentChatConfig, keys: HeadroomKeys): Headro
     tmp_inodes: limit(keys.tmp_inodes),
     tmp_bytes: limit(keys.tmp_bytes),
     disk_bytes: limit(keys.disk_bytes),
+  }
+}
+
+/** CC-1671 S4: read at each exit, so an edit needs no restart. */
+export function resolveCrashLoop(): CrashLoopLimits {
+  const { crashLoopSeconds: seconds, crashLoopLaunches: launches } = readConfig()
+  return {
+    seconds: seconds === null ? null : positiveIntegerFrom('crashLoopSeconds', DEFAULT_CRASH_LOOP_SECONDS),
+    launches:
+      launches === null ? null : positiveIntegerFrom('crashLoopLaunches', DEFAULT_CRASH_LOOP_LAUNCHES),
   }
 }
 

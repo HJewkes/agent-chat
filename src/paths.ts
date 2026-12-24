@@ -70,6 +70,9 @@ export const agentDir = (agentId: string): string => path.join(agentsDir(), agen
 /** Per-Codex-process state, keyed by the Codex pid that its MCP children and hooks share (CC-1509). */
 export const codexHostDir = (hostPid: number): string => path.join(home(), 'codex-hosts', String(hostPid))
 
+/** What a supervised Codex left undelivered, kept for the next `codex run` under that name (CC-1683). */
+export const codexPendingDir = (name: string): string => path.join(home(), 'codex-pending', name)
+
 /** User-defined agent profiles, layered over the four builtins. */
 export const profilesDir = (): string => path.join(home(), 'profiles')
 
@@ -180,6 +183,16 @@ export const watchdogPlistPath = (): string =>
 
 export const watchdogLogDir = (): string =>
   path.join(os.homedir(), 'Library', 'Logs', 'agent-chat-seat-watchdog')
+
+/** The launchd label for `agent-chat seats held-relay`. */
+export const HELD_RELAY_LABEL = 'dev.hjewkes.agent-chat-held-relay'
+
+/** launchd reads agents from the real home, so this ignores `AGENT_CHAT_HOME`. */
+export const heldRelayPlistPath = (): string =>
+  path.join(os.homedir(), 'Library', 'LaunchAgents', `${HELD_RELAY_LABEL}.plist`)
+
+export const heldRelayLogDir = (): string =>
+  path.join(os.homedir(), 'Library', 'Logs', 'agent-chat-held-relay')
 
 /** The systemd user manager reads units from here (CC-816); like launchd's, it ignores `AGENT_CHAT_HOME`. */
 export const systemdUserUnitDir = (): string =>

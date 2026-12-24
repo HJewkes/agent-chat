@@ -4,6 +4,7 @@ import {
 } from '@titan-design/agent-surface'
 import type { AgentProfile } from './agents/types.js'
 import type { Records } from './leak-guard/integrity/record.js'
+import type { PROTOCOL_TOO_OLD } from './protocol-version.js'
 
 // Wire protocol between a session's MCP subprocess and the shared broker.
 // Newline-delimited JSON over a unix socket.
@@ -85,6 +86,7 @@ export interface SpawnResultFields {
     | 'machine_memory_floor'
     | 'machine_predicted_memory'
     | 'machine_predicted_cpu'
+    | 'crash_looping'
     | 'machine_cpu_pressure'
     | 'machine_resource_headroom'
     | 'seat_budget_stop'
@@ -320,6 +322,9 @@ export interface SessionInfo {
  * how other sessions read the `from` attribute.
  */
 export const HUMAN = 'human'
+/** CC-894: the `source` on an automated `account_move`, and the requester its move is recorded under. */
+export const ACCOUNT_MOVE_GUARD = 'guard'
+export const ACCOUNT_GUARD = 'account-guard'
 /** A Codex host's synthetic session id, `codex:<hostPid>@<host>`, names no Claude transcript (CC-1508). */
 export const CODEX_SESSION_PREFIX = 'codex:'
 
@@ -403,6 +408,10 @@ export const EVENT_KINDS = [
   'seat_ask_denied',
   // CC-1455: a print-mode session's inbox hook showed these spooled msgIds. Written by the hook, never by the broker.
   'inbox_shown',
+  // CC-1680: the broker returned these msgIds from chat_inbox; `waitMs` is the oldest one's age. Not subscribable.
+  'inbox_read',
+  // CC-1680: the Codex supervisor handed a spooled message to its thread. Written by `codex run`, never the broker.
+  'delivered_to_thread',
 ] as const
 
 export type EventKind = (typeof EVENT_KINDS)[number]
@@ -613,6 +622,8 @@ export interface DeliveredMessage {
    * is what stops all three answering it, and a recipient cannot infer it.
    */
   audience?: string[]
+  /** CC-1486: set on a chat_inbox replay when an `inbox_shown` receipt says the inbox hook already showed this message. */
+  shown?: boolean
   /** Marks non-conversational deliveries, e.g. an answer coming back from the human. */
   event?: string
   /**
@@ -754,20 +765,20 @@ export const isAgentTeleportReason = (value: unknown): value is (typeof AGENT_TE
 /** The surfaces that put the agent in front of a human who can answer a prompt. */
 export const isInteractiveSurface = (surface: SurfaceName): boolean => surface !== 'headless'
 
-export const WAKE_SOURCES = ['watchdog', 'shepherd', 'console'] as const
+export const WAKE_SOURCES = ['watchdog', 'shepherd', 'console', 'burndown'] as const
 
-/** CC-203, CC-436, CC-1507: marks a send or resume the seat watchdog, Shepherd or titan-console made, so its event row is not read as the human typing. */
+/** CC-203, CC-436, CC-1507: marks a send or resume the seat watchdog, Shepherd, titan-console or a burndown tick made, so its event row is not read as the human typing. */
 export type WakeSource = (typeof WAKE_SOURCES)[number]
 
 /** A frame's `source` is untrusted wire input, so anything but a known source is dropped. */
 export const wakeSource = (value: unknown): WakeSource | undefined =>
   WAKE_SOURCES.find(source => source === value)
 
-export const LAUNCHERS = ['seat-watchdog', 'shepherd'] as const
+export const LAUNCHERS = ['seat-watchdog', 'shepherd', 'autoresearch'] as const
 
 /**
- * CC-1466: the automation that ran a CLI spawn or resume as the human. Display and audit only: the row's
- * actor stays the human, and no gate reads it.
+ * CC-1466: the automation that ran a CLI spawn or resume as the human. The row's actor stays the human.
+ * CC-1671 S4 is the one gate that reads it, to stop automation relaunching a crash-looping agent.
  */
 export type Launcher = (typeof LAUNCHERS)[number]
 
@@ -858,6 +869,8 @@ export type ClientMessage =
        * builds disagreed.
        */
       build?: string
+      /** CC-1728: the wire protocol this client speaks (`protocol-version.ts`); absent from a client older than the handshake. */
+      protocol?: number
     }
   /**
    * Reclaim a registration this session already had, without asking the model.
@@ -884,6 +897,7 @@ export type ClientMessage =
       /** Re-derived on the way back in; a reclaimed registration is still a registration. */
       observed?: ObservedPresence
       build?: string
+      protocol?: number
     }
   /**
    * `declared` rides here as well as on `register` because a session's role or
@@ -1324,9 +1338,10 @@ export type ClientMessage =
    * CC-892: move the named live session to another account, resuming its same conversation there.
    * `to` is `claude`, a profile name or a config dir; `force` lifts the usage refusals only. Human-only
    * like `teleport_abort`: the broker refuses it from a REGISTERED connection. Answered with
-   * `teleport_result`.
+   * `teleport_result`. CC-894: `source: 'guard'` marks the account guard's automated move, which the
+   * broker records as by `account-guard` rather than the human; it still passes the human gate.
    */
-  | { t: 'account_move'; name: string; to: string; force?: boolean }
+  | { t: 'account_move'; name: string; to: string; force?: boolean; source?: typeof ACCOUNT_MOVE_GUARD }
   /**
    * CC-1592: `account_move`'s refusals with nothing ended, for a dry run. Its own frame, not a flag
    * on `account_move`, so a broker that predates it drops it unanswered instead of moving the
@@ -1381,6 +1396,8 @@ export type ClientMessage =
       proof?: string
       /** CC-1646: where a successor lands when its cwd is missing on this machine; absent from older launchers. */
       landing?: string
+      /** CC-1728: the commit the launcher's dist was built from; absent when unstamped or older. */
+      commit?: string
     }
   /** CC-1063: a launcher asks for the single-use nonce its next `host_hello` proof covers. */
   | { t: 'host_challenge' }
@@ -1420,7 +1437,8 @@ export type ServerMessage =
    * broker resolved it from the log. An ordinary register already knows the name
    * it asked for and gets nothing back.
    */
-  | { t: 'register_result'; ok: boolean; reason?: string; name?: string }
+  /** `code` is set when the client must be rebuilt before the broker will serve it (CC-1728). */
+  | { t: 'register_result'; ok: boolean; reason?: string; name?: string; code?: typeof PROTOCOL_TOO_OLD }
   | { t: 'subscribe_result'; ok: boolean; held: number; reason?: string }
   /**
    * Batched, because three agents starting together is one thing that happened,
@@ -1592,7 +1610,8 @@ export type ServerMessage =
   | { t: 'teleport_plan'; ok: boolean; reason?: string; launch?: RemoteLaunch; endSelf?: true }
   | { t: 'teleport_launched_result'; ok: boolean; reason?: string }
   | { t: 'teleport_land_failed_result'; ok: boolean; reason?: string; predecessorLive?: boolean }
-  | { t: 'host_hello_result'; ok: boolean; reason?: string }
+  /** `brokerCommit` (CC-1728): the broker's own build, so a launcher can log the drift too. */
+  | { t: 'host_hello_result'; ok: boolean; reason?: string; brokerCommit?: string }
   /** CC-1063: the nonce for the next `host_hello` on this connection; HMAC it with the host's key. */
   | { t: 'host_challenge_result'; nonce: string }
   /** CC-951: broker -> launcher; does `cwd`, `configDir` and `surface` work on its machine. */
@@ -1784,6 +1803,16 @@ export interface AgentIdentity {
    * terminal — and only the roster needs to say WHICH kind, which it does without
    * every consumer of `AgentLifecycle` growing a case for it.
    */
+  /** CC-1671 S4: launches in a row that crashed; absent at zero. */
+  crashStreak?: number
+  /** CC-1671 S4: set once the streak reaches its limit, so nothing automated relaunches it. A hand resume clears it. */
+  crashLoop?: {
+    count: number
+    code: number | null
+    signal?: string
+    stderrTail?: string
+    at: number
+  }
   exit?: {
     code: number | null
     summary: string

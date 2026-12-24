@@ -69,20 +69,18 @@ export type Verb<Args> = Command<Args, Report, VerbContext>
 export const defineVerb = <Args>(verb: Verb<Args>): Verb<Args> => defineCommand(verb)
 
 /** The registry appends `<value>` to every non-boolean flag; a flag that already names its argument keeps its own. */
-const flagSpec = (verb: Verb<unknown>, key: string, option: Parameters<typeof optionFlagSpec>[2]): string =>
+const flagSpec = <Args>(
+  verb: Verb<Args>,
+  key: string,
+  option: Parameters<typeof optionFlagSpec>[2],
+): string =>
   option.long.includes('<') || isTrueSwitch(verb, key)
     ? `${option.short ? `${option.short}, ` : ''}${option.long}`
     : optionFlagSpec(verb, key, option)
 
 /** A required `z.literal(true)` flag is a bare switch: commander yields `true` when it is present. */
-const isTrueSwitch = (verb: Verb<unknown>, key: string): boolean =>
+const isTrueSwitch = <Args>(verb: Verb<Args>, key: string): boolean =>
   schemaKind(fieldSchema(verb.args, key)) === 'literal'
-
-/** An array-typed positional takes every remaining word: `[name...]`. */
-function variadicAware<Args>(verb: Verb<Args>, name: string): string {
-  const spec = positionalSpec(verb, name)
-  return schemaKind(fieldSchema(verb.args, name)) === 'array' ? spec.replace(/([\]>])$/, '...$1') : spec
-}
 
 /** The registry's `flagToKey` keeps a `<value>` placeholder in the key, so its read of the option misses; strip it here until the package does. */
 const stripPlaceholder = (long: string): string => long.replace(/\s+[<[].*$/, '')
@@ -115,7 +113,7 @@ export function addVerb<Args>(
   )
   if (!options.hidden) sub.description(verb.description)
   if (options.helpGroup !== undefined) sub.helpGroup(options.helpGroup)
-  for (const name of verb.cli?.positional ?? []) sub.argument(variadicAware(verb, name))
+  for (const name of verb.cli?.positional ?? []) sub.argument(positionalSpec(verb, name))
   for (const [key, option] of Object.entries(verb.cli?.options ?? {})) {
     const parser = collectOptionParser(verb, key)
     const spec = flagSpec(verb, key, option)
@@ -140,10 +138,23 @@ async function runVerb<Args>(
   const { envelope, exitCode } = await invokeCommand(verb, args, ctx, { invalidArgsCode: usageExit })
   if (!envelope.ok) {
     console.error(envelope.error)
-    process.exit(exitCode)
+    return exitAfterFlush(exitCode)
   }
   const report = verb.result.parse(envelope.data)
   for (const line of report.lines) console.log(line)
   for (const error of report.errors ?? []) console.error(error)
-  process.exit(report.ok ? 0 : (report.exit ?? 1))
+  return exitAfterFlush(report.ok ? 0 : (report.exit ?? 1))
+}
+
+/** An empty write completes only after the earlier ones have drained; nothing queued means nothing to wait for. */
+const drained = (stream: NodeJS.WriteStream) =>
+  new Promise<void>(resolve => {
+    if (stream.writableLength === 0) resolve()
+    else stream.write('', () => resolve())
+  })
+
+/** A piped stdout drains asynchronously, so exiting right after console.log truncates it at the pipe buffer (CC-1449). */
+export async function exitAfterFlush(code: number): Promise<never> {
+  await Promise.all([drained(process.stdout), drained(process.stderr)])
+  process.exit(code)
 }

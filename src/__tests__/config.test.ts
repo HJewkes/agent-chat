@@ -8,12 +8,15 @@ import {
   resolveAccountRotation,
   resolveAgentSlots,
   resolveCoordinatorGrantableTools,
+  resolveCrashLoop,
   resolveContextHintPolicy,
   resolveFullSuiteSlots,
   resolveGitShellAliases,
   resolveMachineLimits,
   resolveMachineStopLimits,
   resolveNoticeTtlMs,
+  resolveCodexPendingTtlMs,
+  DEFAULT_CODEX_PENDING_TTL_HOURS,
   resolvePermissionHookTimeout,
   resolvePoolProbe,
   resolvePaceControllerMode,
@@ -411,6 +414,30 @@ describe('resolvePermissionHookTimeout', () => {
   })
 })
 
+describe('resolveCodexPendingTtlMs', () => {
+  it('defaults when the key is missing', () => {
+    expect(resolveCodexPendingTtlMs()).toBe(DEFAULT_CODEX_PENDING_TTL_HOURS * 3_600_000)
+  })
+
+  it('reads hours from config.json', () => {
+    writeConfigJson({ codexPendingTtlHours: 6 })
+
+    expect(resolveCodexPendingTtlMs()).toBe(6 * 3_600_000)
+  })
+
+  it('reads null as the sweep turned off', () => {
+    writeConfigJson({ codexPendingTtlHours: null })
+
+    expect(resolveCodexPendingTtlMs()).toBeNull()
+  })
+
+  it('falls back on a value that is not a positive integer', () => {
+    writeConfigJson({ codexPendingTtlHours: 0 })
+
+    expect(resolveCodexPendingTtlMs()).toBe(DEFAULT_CODEX_PENDING_TTL_HOURS * 3_600_000)
+  })
+})
+
 describe('resolveNoticeTtlMs', () => {
   it('defaults to three days, so a weekend away does not lose a notice', () => {
     expect(DEFAULT_NOTICE_TTL_HOURS).toBe(72)
@@ -675,5 +702,23 @@ describe('resolveAccountRotation', () => {
     writeConfigJson({ accountRotation: { enabled: 'no', ceilingPct: 140, exclude: ['personal'] } })
 
     expect(resolveAccountRotation()).toEqual({ enabled: true, ceilingPct: 90, exclude: ['personal'] })
+  })
+})
+
+describe('crash-loop limits (CC-1671 S4)', () => {
+  it('defaults to 30 seconds and 3 launches', () => {
+    expect(resolveCrashLoop()).toEqual({ seconds: 30, launches: 3 })
+  })
+
+  it('reads both keys, and null turns either off', () => {
+    writeConfigJson({ crashLoopSeconds: 45, crashLoopLaunches: null })
+
+    expect(resolveCrashLoop()).toEqual({ seconds: 45, launches: null })
+  })
+
+  it('falls back on a value that is not a positive whole number', () => {
+    writeConfigJson({ crashLoopSeconds: 0, crashLoopLaunches: 'three' })
+
+    expect(resolveCrashLoop()).toEqual({ seconds: 30, launches: 3 })
   })
 })

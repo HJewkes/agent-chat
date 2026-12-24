@@ -5,6 +5,8 @@ import type { DatabaseSync } from 'node:sqlite'
 import {
   encode,
   lineReader,
+  ACCOUNT_GUARD,
+  ACCOUNT_MOVE_GUARD,
   HUMAN,
   isAnswerChannel,
   isAgentTeleportReason,
@@ -85,6 +87,9 @@ import { noticeWakeCapped } from './codex-wake-cap.js'
 import { DeclaredCallers, declaredIdOf, resolveDeclared, type Caller } from './declared-callers.js'
 import { class2RequesterOf, isRefusal, type Class2Asker, type Class2Requester } from './class2-requester.js'
 import { classOf } from './frame-classes.js'
+import { legacyClientHint, protocolRefusal, PROTOCOL_TOO_OLD, type ClientBuild } from '../protocol-version.js'
+import { LauncherDrift } from './launcher-drift.js'
+import { ownBuildCommit } from '../build-commit.js'
 
 /**
  * Ceiling on one `inbox_since` read, so a watcher arming against an old cursor
@@ -495,6 +500,13 @@ export class SocketServer {
   private readonly hooks = new Map<string, HookWait>()
   /** Each connection's open service asks, for the per-connection cap; dies with the connection. */
   private readonly serviceAsks = new WeakMap<Conn, Set<string>>()
+  /** CC-1728: connections whose last registration sent no protocol, with what they said about their build. */
+  private readonly legacyClients = new WeakMap<Conn, ClientBuild>()
+  /** CC-1728: one notice per host whose launcher build differs from this broker's. */
+  private readonly drift = new LauncherDrift(ownBuildCommit(), {
+    notify: body => void this.core.append({ kind: 'notice', actor: 'agent-chat', target: HUMAN, body }),
+    log: detail => logEvent('host_build_mismatch', detail),
+  })
   /** CC-951: connected host launchers, each dropped with its connection. */
   private readonly hosts = new HostDirectory<Conn>()
   /** CC-1059: each pending remote spawn's requesting connection, the only one that may report on it. */
@@ -953,13 +965,17 @@ export class SocketServer {
     }
     if (typeof msg.to !== 'string' || (msg.force !== undefined && typeof msg.force !== 'boolean'))
       return turnedAway('preflight', 'account_move needs a "to" account and a boolean "force"')
+    const source = 'source' in msg ? msg.source : undefined
+    if (source !== undefined && source !== ACCOUNT_MOVE_GUARD)
+      return turnedAway('preflight', `account_move "source" may only be "${ACCOUNT_MOVE_GUARD}"`)
     const { registry } = this.core
     const target = registry.connFor(name)
     const entry = target === undefined ? undefined : registry.entryFor(target)
     if (target === undefined || entry?.agentId === undefined)
       return turnedAway('identity', `no live session with a durable identity is named "${name}"`)
     const subject = this.teleportSubject(target, { ...entry, agentId: entry.agentId })
-    const account = { to: msg.to, by: HUMAN, ...(msg.force === true ? { force: true } : {}) }
+    const by = source === ACCOUNT_MOVE_GUARD ? ACCOUNT_GUARD : HUMAN
+    const account = { to: msg.to, by, ...(msg.force === true ? { force: true } : {}) }
     // CC-1592: answered before teleport is reached, so a dry run records no handoff and ends nothing.
     if (msg.t === 'account_move_check')
       return replyTeleport(conn, this.supervisor.checkAccountMove(subject, account))
@@ -1149,7 +1165,13 @@ export class SocketServer {
         ? this.hosts.hello(conn, hello, frame => reply(conn, frame), verdict === undefined)
         : { ok: false, reason: refusal }
     if (!result.ok) logEvent('host_launcher_refused', { host: hello.host, reason: result.reason })
-    reply(conn, { t: 'host_hello_result', ...result })
+    if (result.ok) this.drift.hello(hello.host, typeof msg.commit === 'string' ? msg.commit : undefined)
+    const brokerCommit = ownBuildCommit()
+    reply(conn, {
+      t: 'host_hello_result',
+      ...result,
+      ...(brokerCommit === undefined ? {} : { brokerCommit }),
+    })
   }
 
   /**
@@ -1238,6 +1260,42 @@ export class SocketServer {
         'same checkout.',
     })
     logEvent('build_mismatch', { name, client: build, broker: ours })
+  }
+
+  /**
+   * CC-1728: refuse a client below the broker's minimum protocol by name, and
+   * remember one that sent none so its registration failures can say it may be skew.
+   */
+  private refuseOldProtocol(conn: Conn, msg: Extract<ClientMessage, { t: 'register' | 'readopt' }>): boolean {
+    const client: ClientBuild = { protocol: msg.protocol, build: msg.build, host: msg.host }
+    if (msg.protocol === undefined) this.legacyClients.set(conn, client)
+    else this.legacyClients.delete(conn)
+    const refusal = protocolRefusal(client)
+    if (refusal === undefined) return false
+    logEvent('protocol_refused', { client: msg.protocol, build: msg.build, host: msg.host })
+    reply(conn, { t: 'register_result', ok: false, reason: refusal, code: PROTOCOL_TOO_OLD })
+    return true
+  }
+
+  private skewHint(conn: Conn): string {
+    const legacy = this.legacyClients.get(conn)
+    return legacy === undefined ? '' : legacyClientHint(legacy)
+  }
+
+  /** Only the "you are not on the bus" refusal is annotated; a legacy client's other failures are its own. */
+  private withSkewHint(conn: Conn, reason: string): string {
+    return reason === 'not registered' ? reason + this.skewHint(conn) : reason
+  }
+
+  private failedRegistration(
+    conn: Conn,
+    result: { ok: boolean; reason?: string },
+  ): Extract<ServerMessage, { t: 'register_result' }> {
+    return {
+      t: 'register_result',
+      ...result,
+      reason: (result.reason ?? 'registration failed') + this.skewHint(conn),
+    }
   }
 
   /**
@@ -1447,7 +1505,7 @@ export class SocketServer {
       recipients: result.recipients,
       results: result.results,
       ...(result.msgId === undefined ? {} : { msgId: result.msgId }),
-      ...(result.reason === undefined ? {} : { reason: result.reason }),
+      ...(result.reason === undefined ? {} : { reason: this.withSkewHint(conn, result.reason) }),
       ...(result.suppressLive || (result.deliveries.length > 0 && result.deliveries.every(d => !d.live))
         ? { held: true }
         : {}),
@@ -2122,6 +2180,9 @@ export class SocketServer {
       if (held?.ok) return replyHeld(conn, to, held.msgId)
       return this.failHumanSend(conn, to, held?.reason)
     }
+    const pushHold = source === undefined ? undefined : core.registry.pushHold(to)
+    if (source !== undefined && pushHold !== undefined)
+      return this.holdAutomatedWake(conn, { to, text, source, pushHold })
     const { msgId } = core.append({
       kind: 'message',
       actor: HUMAN,
@@ -2141,6 +2202,38 @@ export class SocketServer {
     })
     logEvent('route', { kind: 'message', msgId, from: HUMAN, to, delivered: true, recipients: [to] })
     reply(conn, { t: 'send_result', ok: true, msgId, recipients: [to] })
+  }
+
+  /**
+   * CC-1550: a watchdog, Shepherd or console wake is not the owner typing, so it does not
+   * override a retired or parked session's push hold. It waits in the inbox, and its row
+   * does not count as the owner's word to a park teleport's successor.
+   */
+  private holdAutomatedWake(
+    conn: Conn,
+    wake: { to: string; text: string; source: WakeSource; pushHold: string },
+  ): void {
+    const { to, text, source, pushHold } = wake
+    const { msgId } = this.core.append({
+      kind: 'message',
+      actor: HUMAN,
+      target: to,
+      body: text,
+      meta: { source, push_hold: pushHold },
+    })
+    logEvent('route', { kind: 'message', msgId, from: HUMAN, to, delivered: false, held: pushHold })
+    const reason =
+      `"${to}" is ${pushHold}, so this ${source} wake is kept in its inbox and not pushed; ` +
+      'do not resend it.'
+    reply(conn, {
+      t: 'send_result',
+      ok: true,
+      held: true,
+      msgId,
+      recipients: [to],
+      results: [{ name: to, status: 'held', reason }],
+      reason,
+    })
   }
 
   /**
@@ -2215,7 +2308,45 @@ export class SocketServer {
       code: 'not_registered',
       reason:
         `the broker has no registration for this connection, so "${msg.t}" was refused. ` +
-        'If you hold an identity, register again — nothing about your session has to restart.',
+        'If you hold an identity, register again — nothing about your session has to restart.' +
+        this.skewHint(conn),
+    })
+  }
+
+  private handleInbox(
+    name: string | undefined,
+    msg: Extract<ClientMessage, { t: 'inbox' }>,
+  ): Extract<ServerMessage, { t: 'inbox_result' }> {
+    const result =
+      msg.after !== undefined
+        ? this.inboxAfter(name, msg.after, msg.limit)
+        : { t: 'inbox_result' as const, messages: name ? this.core.events.inboxFor(name, msg.limit) : [] }
+    if (name === undefined) return result
+    const messages = this.markShown(name, result.messages)
+    this.logInboxRead(name, messages)
+    return { ...result, messages }
+  }
+
+  /** CC-1486: a replay is a log, so a message the inbox hook already showed is marked, never dropped. */
+  private markShown(name: string, messages: DeliveredMessage[]): DeliveredMessage[] {
+    if (messages.length === 0) return messages
+    const oldest = Math.min(...messages.map(m => m.at))
+    const shown = this.core.events.shownMsgIds(
+      name,
+      messages.map(m => m.msgId),
+      oldest,
+    )
+    return messages.map(m => (shown.has(m.msgId) ? { ...m, shown: true } : m))
+  }
+
+  /** CC-1680: one receipt per read that returned records, so "how long did it wait" is a query. */
+  private logInboxRead(reader: string, messages: DeliveredMessage[]): void {
+    if (messages.length === 0) return
+    const oldest = Math.min(...messages.map(m => m.at))
+    this.core.append({
+      kind: 'inbox_read',
+      actor: reader,
+      meta: { msgIds: messages.map(m => m.msgId).join(','), waitMs: String(Date.now() - oldest) },
     })
   }
 
@@ -2265,7 +2396,7 @@ export class SocketServer {
     this.hintUnregistered(conn, msg)
     switch (msg.t) {
       case 'register': {
-        if (this.refuseLauncherRegister(conn)) return
+        if (this.refuseLauncherRegister(conn) || this.refuseOldProtocol(conn, msg)) return
         // Closing the displaced socket is what makes a takeover final: leaving it
         // open would let the predecessor keep writing under a name it no longer
         // holds. `end` rather than `destroy` so the fatal frame is flushed first
@@ -2280,14 +2411,14 @@ export class SocketServer {
           ),
         )
         if (result.ok) this.noteBuildMismatch(msg.name, msg.build)
-        reply(conn, { t: 'register_result', ...result })
+        reply(conn, result.ok ? { t: 'register_result', ...result } : this.failedRegistration(conn, result))
         if (result.ok) core.deliverStranded(msg.name)
         if (result.ok && dark !== undefined) core.deliverHeld(msg.name, dark)
         if (result.ok) this.showUndeliveredHandoff(msg, returning)
         return
       }
       case 'readopt':
-        if (this.refuseLauncherRegister(conn)) return
+        if (this.refuseLauncherRegister(conn) || this.refuseOldProtocol(conn, msg)) return
         return this.handleReadopt(conn, msg)
       case 'status':
         return reply(conn, {
@@ -2326,11 +2457,8 @@ export class SocketServer {
         return this.handleEndorseRequest(conn, msg)
       case 'endorse_approve':
         return this.handleEndorseApprove(conn, msg.msgId, { text: msg.text, to: msg.to })
-      case 'inbox': {
-        const name = core.registry.nameOf(conn)
-        if (msg.after !== undefined) return reply(conn, this.inboxAfter(name, msg.after, msg.limit))
-        return reply(conn, { t: 'inbox_result', messages: name ? core.events.inboxFor(name, msg.limit) : [] })
-      }
+      case 'inbox':
+        return reply(conn, this.handleInbox(core.registry.nameOf(conn), msg))
       case 'queue':
         return reply(conn, {
           t: 'queue_result',
