@@ -1,15 +1,23 @@
 import { spawn } from 'node:child_process'
 import fs from 'node:fs'
-import type { HealthPayload } from '../api-contract.js'
+import type { HealthPayload, LoopStallHealth } from '../api-contract.js'
+import { LOOP_STALL_EVENT, LOOP_STALL_MS } from '../broker/loop-stall.js'
 import { installCrashLog } from '../broker/crash-log.js'
 import { probeHealth } from '../broker/doctor.js'
 import { activeHold, clearHold, writeHold } from '../broker/hold.js'
 import { exitWithWatchedPid } from '../broker/parent-watch.js'
 import { isProcessAlive, probeSocket, readMeta, readPidFile, removeStateFiles } from '../broker/lifecycle.js'
-import { recordLoginPath, resolveBasePath } from '../agents/base-path.js'
+import { clearInheritedShimEnv, recordLoginPath, resolveBasePath } from '../agents/base-path.js'
 import { cliEntry, defaultPort, home, logPath, socketPath } from '../paths.js'
 import { type ServerMessage } from '../protocol.js'
-import { withoutLaunchIdentity } from '../launch-identity.js'
+import {
+  PID_FILE_DELAY_ENV,
+  RESTART_GAP_ENV,
+  RESTART_TOKEN_ENV,
+  withoutLaunchIdentity,
+} from '../launch-identity.js'
+import { isEphemeralHome } from '../broker/ephemeral.js'
+import { MAX_RESTART_LOCK_S, releaseRestartLock, takeRestartLock } from '../broker/restart-lock.js'
 import { fail, withBroker } from './client.js'
 import { brokerSource, guardRestart, unreachableMessage } from './restart-guard.js'
 
@@ -51,21 +59,32 @@ export async function status(options: { port?: number }): Promise<void> {
   }
   console.log(
     s.health === null
-      ? 'http     no answer'
+      ? `http     no answer (a blocked event loop logs ${LOOP_STALL_EVENT} in ${logPath()})`
       : `http     ok  uptime ${Math.round(s.health.uptime_ms / 1000)}s  ` +
           `${s.health.sessions} sessions  ${s.health.queue_open} open`,
   )
+  if (s.health?.loop) console.log(loopLine(s.health.loop, Date.now()))
   // The socket is the answer to "is it running"; nothing else here is.
   if (!s.socket) process.exit(1)
+}
+
+/** CC-1699: the event-loop blocks `/health` reports, so a broker that answers late says why. */
+export function loopLine(loop: LoopStallHealth, now: number): string {
+  if (loop.stalls === 0) return `loop     no block of ${LOOP_STALL_MS} ms or more since start`
+  const ago = loop.last_at === undefined ? '' : `, ${Math.round((now - loop.last_at) / 1000)}s ago`
+  return (
+    `loop     ${loop.stalls} block(s) of ${LOOP_STALL_MS} ms or more, worst ${loop.worst_ms} ms, ` +
+    `last ${loop.last_ms ?? 0} ms${ago} (${LOOP_STALL_EVENT} in the broker log)`
+  )
 }
 
 /** Attached sessions at stop time, or null when the broker is already unreachable. */
 async function attachedSessions(): Promise<number | null> {
   try {
-    const res = (await withBroker(b => b.request({ t: 'list' }, 'list_result'))) as Extract<
-      ServerMessage,
-      { t: 'list_result' }
-    >
+    // No auto-start: a stop must never start a broker, and under a restart lock it would wait out the lock.
+    const res = (await withBroker(b => b.request({ t: 'list' }, 'list_result'), {
+      autoStart: false,
+    })) as Extract<ServerMessage, { t: 'list_result' }>
     return res.sessions.length
   } catch {
     return null
@@ -82,7 +101,9 @@ export async function start(options: { port?: number; foreground?: boolean }): P
     // Exactly what `agent-chat broker` has always done, and still the same code
     // path: the hidden alias and this flag must not drift apart.
     if (port !== undefined) process.env.AGENT_CHAT_PORT = String(port)
-    // Every auto-start lands here, so the broker's own children get a full PATH (CC-456).
+    // Every auto-start lands here, so the broker's own children get a full PATH (CC-456), and
+    // none of the push guard of an agent session that started it (CC-1653).
+    clearInheritedShimEnv(process.env)
     process.env.PATH = resolveBasePath({ env: process.env, stateDir: home() })
     exitWithWatchedPid(process.env)
     installCrashLog()
@@ -92,6 +113,16 @@ export async function start(options: { port?: number; foreground?: boolean }): P
     return
   }
 
+  const launched = await launchDetached(port)
+  if (!launched.up) fail(notAnswering())
+  printUp()
+}
+
+/** `token` is a restart's lock token: the one credential a broker may bind with while the lock is held. */
+async function launchDetached(
+  port: number | undefined,
+  token?: string,
+): Promise<{ pid: number | undefined; up: boolean }> {
   // Only the detached start lifts a hold: `agent-chat broker`, which every auto-start runs, is the foreground path.
   clearHold()
   recordLoginPath(home(), process.env.PATH)
@@ -101,13 +132,18 @@ export async function start(options: { port?: number; foreground?: boolean }): P
   const env = withoutLaunchIdentity(
     port === undefined ? process.env : { ...process.env, AGENT_CHAT_PORT: String(port) },
   )
-  spawn(process.execPath, [cliEntry(), 'broker'], { detached: true, stdio: 'ignore', env }).unref()
+  if (token !== undefined) env[RESTART_TOKEN_ENV] = token
+  const pidFileDelay = process.env[PID_FILE_DELAY_ENV]
+  if (token !== undefined && pidFileDelay !== undefined) env[PID_FILE_DELAY_ENV] = pidFileDelay
+  const child = spawn(process.execPath, [cliEntry(), 'broker'], { detached: true, stdio: 'ignore', env })
+  child.unref()
+  return { pid: child.pid, up: await waitFor(() => probeSocket(), TERM_GRACE_MS) }
+}
 
-  const up = await waitFor(() => probeSocket(), TERM_GRACE_MS)
-  if (!up) {
-    console.error(`Started, but nothing is answering on ${socketPath()} yet. Check: agent-chat service logs`)
-    process.exit(1)
-  }
+const notAnswering = (): string =>
+  `Started, but nothing is answering on ${socketPath()} yet. Check: agent-chat service logs`
+
+function printUp(): void {
   const meta = readMeta()
   console.log(`Broker up on ${socketPath()}${meta?.port ? ` and port ${meta.port}` : ''}.`)
 }
@@ -170,16 +206,70 @@ async function stopBroker(held = false): Promise<void> {
   }
 }
 
+/**
+ * TP-4347: the lock is taken here rather than in restart-window.sh, so manual and rollback
+ * restarts are covered too. Released on every return; a crash leaves a lock whose holder
+ * pid is dead, which counts as none.
+ */
 export async function restart(options: { port?: number; force?: boolean }): Promise<void> {
   await refuseIfBusy('restart', options.force)
+  const lock = takeRestartLock(MAX_RESTART_LOCK_S)
+  if ('holder' in lock) {
+    const { pid, until } = lock.holder
+    fail(`restart: another restart holds the lock (pid ${pid}, until ${new Date(until).toISOString()})`)
+  }
+  let failure: string | undefined
+  try {
+    failure = await restartUnderLock(options, lock.token)
+  } finally {
+    releaseRestartLock(lock.token)
+  }
+  if (failure !== undefined) fail(failure)
+}
+
+/** Returns why the restart failed, or undefined once the broker this restart launched owns the socket. */
+async function restartUnderLock(options: { port?: number }, token: string): Promise<string | undefined> {
   const previous = readMeta()?.port ?? undefined
   await stopBroker()
   // §4.5: the registry is in-memory, so process lifetime IS the registration
   // lease. Everything durable survives; presence does not, briefly.
   console.log('Registrations are in-memory: every session shows as reconnecting for a few seconds.')
-  const port = options.port ?? previous
-  await start(port === undefined ? {} : { port })
+  await testRestartGap()
+  if (await probeSocket()) return notOurBroker(readPidFile(), undefined)
+  const launched = await launchDetached(options.port ?? previous, token)
+  if (!launched.up) return notAnswering()
+  const owner = await pidFileOwner(launched.pid)
+  if (owner !== launched.pid) return notOurBroker(owner, launched.pid)
+  printUp()
+  return undefined
 }
+
+/**
+ * The pid file is written after the HTTP bind, which a loaded boot can push well past 3 s (CC-1727),
+ * so an absent file while our broker lives means "still booting", not "lost the race". Only a file
+ * naming another pid, or our broker exiting, ends the wait early.
+ */
+async function pidFileOwner(launchedPid: number | undefined): Promise<number | null> {
+  if (launchedPid === undefined) return readPidFile()
+  await waitFor(async () => readPidFile() !== null || !isProcessAlive(launchedPid), OWN_PID_FILE_WAIT_MS)
+  return readPidFile()
+}
+
+/** Well inside the restart lock taken just before, so the lock covers the whole wait. */
+const OWN_PID_FILE_WAIT_MS = (MAX_RESTART_LOCK_S * 1000) / 2
+
+const notOurBroker = (onSocket: number | null, ours: number | undefined): string =>
+  `restart: the broker on the socket (pid ${onSocket ?? 'unknown'}) is not the one this restart ` +
+  `started (pid ${ours ?? 'none: another broker was already up'})`
+
+/** Test seam: widens the gap a racing session reconnect lands in. Honoured only under an ephemeral home. */
+async function testRestartGap(): Promise<void> {
+  const ms = Number(process.env[RESTART_GAP_ENV])
+  if (!isEphemeralHome(home()) || !Number.isFinite(ms) || ms <= 0) return
+  await new Promise(resolve => setTimeout(resolve, Math.min(ms, MAX_TEST_GAP_MS)))
+}
+
+const MAX_TEST_GAP_MS = 10_000
 
 /** Last `n` lines of `text`, ignoring a trailing newline. */
 export function tailLines(text: string, n: number): string[] {

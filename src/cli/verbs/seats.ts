@@ -12,7 +12,9 @@ import { readAccountBudget, readBudget } from '../../agents/budget.js'
 import { hostIdentity } from '../../server/host.js'
 import {
   countLiveHeadless,
+  cpuPressurePercent,
   machineStatus,
+  readCpuPressure,
   readLoad5,
   readMemoryFree,
   readMemoryPressure,
@@ -21,7 +23,16 @@ import {
   swapPercent,
   type MachineStatus,
 } from '../../agents/machine-guard.js'
-import { resolveMachineLimits, resolveMachineStopLimits, resolvePoolProbe } from '../../config.js'
+import { readHostHeadroom } from '../../agents/host-headroom.js'
+import {
+  resolveDetachedAlert,
+  resolveMachineLimits,
+  resolveMachineStopLimits,
+  resolvePoolPickMode,
+  resolvePoolProbe,
+} from '../../config.js'
+import { readPoolPick } from '../../agents/seats/pool-route.js'
+import { readSeatSpawn } from '../../agents/seats/spawn-gate-read.js'
 import { machineStop, type MachineStop, type MachineStopReadings } from '../../agents/seats/stops.js'
 import { slotUsage } from '../../suite-slots.js'
 import { EventLog } from '../../broker/event-log.js'
@@ -101,6 +112,12 @@ import { claimsPort, eventsVerdictsPort, shepherdPort } from '../../agents/seats
 import { SURFACE_NAMES, type ServerMessage, type SurfaceName } from '../../protocol.js'
 import { addVerb, defineVerb, Report } from '../command.js'
 import { seatPlanOptions } from './burndown.js'
+import { runGuard } from '../../agents/account-guard-pass.js'
+import { agentLiveness, hostProbe } from '../../agents/detached-reap.js'
+import { brokerRoster, runDetachedAlert, type DetachedPorts } from '../../agents/seats/detached-alert-run.js'
+import { loadNotified, saveNotified } from '../../agents/seats/notified-state.js'
+import { watchdogLines, type SubPass } from '../../agents/seats/sub-pass.js'
+import { liveGuardDeps } from './accounts-guard.js'
 import { watchdogInstallOn, watchdogStatusOn, watchdogUninstallOn } from './watchdog-job.js'
 import {
   notifyAsWatchdog,
@@ -115,6 +132,13 @@ import { buildRelaunchHandoff } from '../../agents/seats/relaunch-handoff.js'
 import { identityTranscript } from '../../agents/resume-session.js'
 import { respawnSeat } from './seat-respawn.js'
 import { seatsCoordinatorsVerb } from './seats-coordinators.js'
+import { seatsWatchVerb } from './seats-watch.js'
+import { seatsHeldRelayVerb } from './seats-held-relay.js'
+import {
+  seatsHeldRelayInstallVerb,
+  seatsHeldRelayStatusVerb,
+  seatsHeldRelayUninstallVerb,
+} from './held-relay-job.js'
 import { refreshSeatHeartbeat, seatsHeartbeatGapsVerb, seatsHeartbeatInstallVerb } from './seats-heartbeat.js'
 import { checkHeartbeat } from '../../agents/seats/heartbeat-check.js'
 import { logEvent } from '../../broker/log.js'
@@ -342,8 +366,37 @@ function liveDeps(root: string, client: BrokerClient): WatchdogDeps {
   }
 }
 
+/** CC-894: the account guard runs after the seats pass. */
+const guardPass = (root: string, client: BrokerClient, dryRun: boolean): SubPass => ({
+  label: 'guard',
+  run: () => runGuard(liveGuardDeps(root, client), { dryRun }),
+})
+
+export const detachedAlertStatePath = (): string => path.join(home(), 'detached-alert.json')
+
+/** OWNER-2: agents whose broker connection stayed closed past the threshold, as one human-queue notice. */
+function detachedPass(client: BrokerClient, dryRun: boolean): SubPass {
+  const file = detachedAlertStatePath()
+  const ports: DetachedPorts = {
+    rules: resolveDetachedAlert(),
+    roster: brokerRoster(client),
+    probe: agent => agentLiveness(agent, hostProbe),
+    loadState: () => loadNotified(file),
+    saveState: notified => saveNotified(file, notified),
+    notify: notifyAsWatchdog,
+    log: detail => logEvent('detached_alert', detail),
+  }
+  return { label: 'detached', run: () => runDetachedAlert(ports, { dryRun, nowMs: Date.now() }) }
+}
+
 async function liveRun(root: string, options: WatchdogOptions): Promise<Report> {
-  const lines = await withRunningBroker(client => runWatchdog(liveDeps(root, client), options))
+  const lines = await withRunningBroker(client =>
+    watchdogLines(
+      () => runWatchdog(liveDeps(root, client), options),
+      [guardPass(root, client, options.dryRun), detachedPass(client, options.dryRun)],
+      options.seats !== undefined,
+    ),
+  )
   return { ok: true, lines }
 }
 
@@ -407,7 +460,9 @@ export const seatsWatchdogVerb = defineVerb({
     'delete the entry to re-enable), a seat at its spend stop, or any seat while the owner seat has ' +
     'announced a broker restart without "restart done". A latest journal line starting WRAP, PARKED ' +
     'or BUDGET-PAUSE stops both the wake and the resume until the seat logs an ordinary line. Pages ' +
-    'tp-operator once per live seat blocked on AskUserQuestion over 5 min (CC-1057). An ' +
+    'tp-operator once per live seat blocked on AskUserQuestion over 5 min (CC-1057). On a full run, ' +
+    'files one human-queue notice for agents detached from the broker past detachedAlert.thresholdMinutes ' +
+    '(OWNER-2). An ' +
     'unparsable seat-watchdog.json is an error and the run does nothing',
   args: z.object({
     dryRun: z.boolean().optional(),
@@ -593,15 +648,22 @@ function statusDeps(root: string, client: BrokerClient): StatusDeps {
       const { sessionId } = hostIdentity()
       return sessionId === undefined ? null : readBudget(sessionId)
     },
+    nextSpawn: {
+      mode: resolvePoolPickMode(),
+      pick: spawn => readPoolPick(root, spawn),
+      gate: spawn => readSeatSpawn(root, spawn),
+    },
   }
 }
 
-/** The live memory, swap, pressure level and load readings the machine stop decides on. */
+/** The live memory, swap, pressure level, CPU pressure, load and disk headroom readings the machine stop decides on. */
 export const readMachineStopReadings = (): MachineStopReadings => ({
   memoryFreePercent: readMemoryPressure(),
   load5: readLoad5(),
   swapUsedPercent: swapPercent(readSwapUsage()),
   pressureLevel: readPressureLevel(),
+  cpuPressurePercent: cpuPressurePercent(readCpuPressure()),
+  headroom: readHostHeadroom(),
 })
 
 /** CC-431, CC-492: the live memory, swap, pressure level and load readings against the stop limits. */
@@ -616,7 +678,9 @@ function readMachineStatus(agents: AgentIdentity[]): MachineStatus {
   const readings = {
     liveHeadless: countLiveHeadless(agents),
     memory: readMemoryFree(),
+    cpuPressure: readCpuPressure(),
     swap: readSwapUsage(),
+    headroom: readHostHeadroom(),
   }
   return machineStatus(readings, resolveMachineLimits(), slotUsage(suiteSlotDeps()))
 }
@@ -979,4 +1043,9 @@ export function addSeatsCommands(program: Commander): void {
   addVerb(seats, seatsHeartbeatCheckVerb)
   addVerb(seats, seatsHeartbeatGapsVerb)
   addVerb(seats, seatsCoordinatorsVerb)
+  addVerb(seats, seatsWatchVerb)
+  addVerb(seats, seatsHeldRelayVerb)
+  addVerb(seats, seatsHeldRelayInstallVerb)
+  addVerb(seats, seatsHeldRelayUninstallVerb)
+  addVerb(seats, seatsHeldRelayStatusVerb)
 }

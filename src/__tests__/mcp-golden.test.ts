@@ -31,6 +31,8 @@ function fakeBroker(reply: ServerMessage | undefined, sent: ClientMessage[]): Br
       if (reply === undefined) throw new Error('no broker reply scripted for this case')
       return reply
     },
+    /** A scripted reply stands for a held registration; none means the client never registered. */
+    replayRegistration: async () => reply,
   } as unknown as BrokerClient
 }
 
@@ -572,7 +574,17 @@ function unregistered(c: CallCase): CallCase {
   return rest
 }
 
-const SPAWN_STRINGS = ['cwd', 'briefing', 'worktree', 'config_dir', 'resume_session', 'predecessor', 'task']
+const SPAWN_STRINGS = [
+  'cwd',
+  'briefing',
+  'worktree',
+  'config_dir',
+  'resume_session',
+  'predecessor',
+  'task',
+  'slice',
+  'route_override',
+]
 
 /** CC-106 S6: every optional string goes through `present()`, so a blank one leaves the frame as `optionalString` did. */
 const AGENT_SPAWN_CASES: CallCase[] = [
@@ -628,6 +640,11 @@ const AGENT_SPAWN_CASES: CallCase[] = [
   spawnCase('return_contract none', { ...SPAWN_ARGS, return_contract: 'none' }, { reply: spawned() }),
   spawnCase('return_contract misspelled', { ...SPAWN_ARGS, return_contract: 'off' }),
   spawnCase('task and role', { ...SPAWN_ARGS, task: 'CC-1', role: 'reviewer' }, { reply: spawned() }),
+  spawnCase(
+    'slice and route_override',
+    { ...SPAWN_ARGS, task: 'CC-1', slice: 'b', route_override: 'touches auth' },
+    { reply: spawned() },
+  ),
   spawnCase('host named', { ...SPAWN_ARGS, host: 'mac' }, { reply: spawned({ host: 'mac' }) }),
   spawnCase('host blank', { ...SPAWN_ARGS, host: '  ' }, { reply: spawned() }),
   spawnCase('role a numbered fix round', { ...SPAWN_ARGS, role: 'fix-round-2' }, { reply: spawned() }),
@@ -836,6 +853,20 @@ const CHAT_REGISTER_CASES: CallCase[] = [
     reply: registered({ ok: false, reason: 'name "bob" is taken' }),
   },
   { label: 'spawned agent, same name', tool: 'chat_register', spawnedAs: 'scout', args: { name: 'scout' } },
+  {
+    label: 'spawned agent, same name, registration replayed',
+    tool: 'chat_register',
+    spawnedAs: 'scout',
+    args: { name: 'scout' },
+    reply: registered({ ok: true }),
+  },
+  {
+    label: 'spawned agent, same name, replay refused',
+    tool: 'chat_register',
+    spawnedAs: 'scout',
+    args: { name: 'scout' },
+    reply: registered({ ok: false, reason: 'agent a1 has been retired' }),
+  },
   { label: 'spawned agent, another name', tool: 'chat_register', spawnedAs: 'scout', args: { name: 'me' } },
   {
     label: 'spawned agent, bad declared',

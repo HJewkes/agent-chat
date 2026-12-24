@@ -99,7 +99,9 @@ parked count. `--json` is unchanged, and it cannot be combined with `--brief`.
 The tick walks that same order (CC-768): `planSeat` orders rows with `planOrder` over this week's
 `milestones/<week>.yml` in the autonomy root, and each dispatch carries its `tier`. With no file and no planning
 tags the order is `dispatchOrder`'s. A task `planOrder` drops as `dep-blocked` or `gated:<id>` is a `plan-blocked`
-refusal with that reason. The file is read as `plan --scored` reads it, with epics checked against every task on disk. A file that
+refusal with that reason. A row a dependency sentence blocks (`depends on <open ID>` in its title, `done_when` or
+notes) is a `dep-blocked` refusal, `<sentence> names open <ID>`, and `plan --scored` prints the same line for it.
+The file is read as `plan --scored` reads it, with epics checked against every task on disk. A file that
 parses is used even when it has errors, and each error is reported as a `plan-blocked` refusal; a file that does
 not parse is left out, so the tick orders by the tags alone.
 
@@ -431,6 +433,29 @@ dispatch from the first tick at or after it. A tick row's time is the tick's sta
 wait leaves out planning time. An exit with no dispatch within `--max-wait-min` (default 30)
 is reported as unmatched and left out of the median, since that slot waited for ready work,
 not for a tick.
+
+### Claim-ending wake (TP-4867)
+
+`claimWake` in `~/.agent-chat/config.json` makes the broker run a command when a broker claim
+(`chat_claim`) ends: released with `chat_release`, dropped when its holder's connection closes or
+the holder is retired, dropped when a teleport successor never arrives, or released for a spawn
+that never registered. A re-claim that replaces the holder's own claim does not count. It is the
+claim-side twin of Shepherd's merge wake (TP-1433), and it is off while the key is unset:
+
+```json
+"claimWake": {
+  "argv": ["systemctl", "--user", "start", "--no-block", "agent-chat-burndown.service"],
+  "settleMs": 20000,
+  "timeoutMs": 10000
+}
+```
+
+`argv` runs with no shell. `cwd` (absolute) is optional. `settleMs` defaults to 20000, at most 30000:
+the first claim end opens the window, and every end inside it shares one run when it closes.
+`timeoutMs` defaults to 10000. The broker never waits on the command; it logs `claim_wake_ran` or
+`claim_wake_failed` in the broker log, and an invalid value is logged as `config_invalid` and treated
+as unset. The key is read when a window opens, so an edit needs no broker restart. A broker restart
+inside a window drops the pending wake; the timer still covers it.
 
 ### Publish tasks (CC-987)
 

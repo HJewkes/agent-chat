@@ -270,10 +270,112 @@ describe('an account move refused before anything ends', () => {
   })
 })
 
+describe('an account move dry run (CC-1592)', () => {
+  const humanCheck = () => {
+    const { conn, replies } = connection()
+    return moveAs(conn, replies, { t: 'account_move_check', name: 'scout', to: 'server' })
+  }
+
+  it('answers an over-ceiling target’s refusal with no handoff row and no signal', async () => {
+    startServer(fakeAccounts(['five_hour 96% is at or over the ceiling of 95%']))
+    registerSubject()
+    writeSourceTranscript()
+
+    const result = await humanCheck()
+
+    expect(result.ok).toBe(false)
+    expect(result.reason).toMatch(/five_hour 96% is at or over the ceiling of 95%.*scout was not ended/)
+    expect(kinds()).not.toContain('agent_handoff')
+    expect(signals).toEqual([])
+  })
+
+  it('answers a good target ok and ends, records and moves nothing', async () => {
+    startServer(fakeAccounts())
+    registerSubject()
+    const source = writeSourceTranscript()
+
+    const result = await humanCheck()
+
+    expect(result).toMatchObject({ ok: true, name: 'scout' })
+    expect(checked).toBe(1)
+    expect(kinds()).not.toContain('agent_handoff')
+    expect(signals).toEqual([])
+    expect(fs.existsSync(source)).toBe(true)
+    expect(fs.existsSync(transcriptPath(cwd, SESSION, toDir))).toBe(false)
+  })
+
+  it('refuses the check from a registered connection without reading the target', async () => {
+    startServer(fakeAccounts())
+    registerSubject()
+
+    const result = await moveAs(subjectConn, subjectReplies, {
+      t: 'account_move_check',
+      name: 'scout',
+      to: 'server',
+    })
+
+    expect(result.ok).toBe(false)
+    expect(result.reason).toMatch(/human/)
+    expect(checked).toBe(0)
+  })
+})
+
+describe('who an account move is recorded as by (CC-894)', () => {
+  const handoffMeta = () => core.events.agentEvents().find(r => r.kind === 'agent_handoff')?.meta
+
+  // Mutation: recording every account_move as by the human hides the guard's automated move.
+  it('records the account guard’s move as by account-guard, not the human', async () => {
+    startServer(fakeAccounts())
+    registerSubject()
+    writeSourceTranscript()
+    const { conn, replies } = connection()
+
+    const result = await moveAs(conn, replies, {
+      t: 'account_move',
+      name: 'scout',
+      to: 'server',
+      source: 'guard',
+    })
+
+    expect(result.ok).toBe(true)
+    expect(handoffMeta()).toMatchObject({ reason: 'account', account_by: 'account-guard' })
+  })
+
+  // Mutation: defaulting the requester to the guard misattributes the owner's own move-account.
+  it('records an owner-run move-account as by the human', async () => {
+    startServer(fakeAccounts())
+    registerSubject()
+    writeSourceTranscript()
+
+    const result = await humanMove()
+
+    expect(result.ok).toBe(true)
+    expect(handoffMeta()).toMatchObject({ reason: 'account', account_by: 'human' })
+  })
+
+  // Mutation: accepting any source lets a frame claim a requester the broker never vetted.
+  it('refuses a source other than the guard before anything ends', async () => {
+    startServer(fakeAccounts())
+    registerSubject()
+    const { conn, replies } = connection()
+
+    const result = await moveAs(conn, replies, {
+      t: 'account_move',
+      name: 'scout',
+      to: 'server',
+      source: 'someone',
+    } as unknown as ClientMessage)
+
+    expect(result.ok).toBe(false)
+    expect(checked).toBe(0)
+    expect(signals).toEqual([])
+  })
+})
+
 describe('an account move that goes through', () => {
   it('resumes the same session id on the target, carrying tags and subscriptions', async () => {
     startServer(fakeAccounts())
-    registerSubject()
+    const predecessor = registerSubject()
     const source = writeSourceTranscript()
 
     const result = await humanMove()
@@ -287,6 +389,8 @@ describe('an account move that goes through', () => {
     expect(JSON.parse(plan.env.AGENT_CHAT_SUBSCRIPTIONS ?? 'null')).toEqual(SUBSCRIPTIONS)
     const row = spawnRowFor(result.agentId as string)
     expect(row?.meta).toMatchObject({ session_id: SESSION, config_dir: toDir, account_from: fromDir })
+    // CC-1592: the subject is a hand-started session the broker adopted, with no spawn profile.
+    expect(spawnRowFor(predecessor)?.meta.origin).toBe('adopted')
     expect(fs.readFileSync(transcriptPath(cwd, SESSION, toDir), 'utf8')).toBe('{"turn":1}\n{"turn":2}\n')
     expect(fs.existsSync(source)).toBe(false)
     // A resumed pane opens on the conversation with no prompt typed into it.

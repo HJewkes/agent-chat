@@ -3,6 +3,8 @@ import path from 'node:path'
 import { resolveGitShellAliases, resolvePermissionHookTimeout } from '../config.js'
 import { GIT_SHIM_DIR_ENV, writeGitShim } from '../leak-guard/git-shim.js'
 import { defaultScanInputs, hooksDirOf, probeScanner, writeGitHooks } from '../leak-guard/hooks-dir.js'
+import { startupRecords } from '../leak-guard/integrity/env-records.js'
+import type { LaunchAdmission, LaunchWrite, Survivor } from '../broker/integrity-ledger.js'
 import { agentDir, cliEntry } from '../paths.js'
 import type { IsolationName, SurfaceName } from '../protocol.js'
 import { inboxSpoolDir } from '../server/inbox-spool.js'
@@ -190,6 +192,24 @@ const withoutUserSettings = (denies: string[]): Record<string, unknown> => ({
   ...(denies.length === 0 ? {} : { permissions: { deny: denies } }),
 })
 
+const leakGuardEntry = (entry: string, phase: 'pretool' | 'posttool', nonce?: string): HookEntry => {
+  const verb = `leak-guard ${phase}${nonce === undefined ? '' : ` --integrity ${shellQuote(nonce)}`}`
+  return {
+    matcher: PRETOOL_MATCHER,
+    hooks: [{ type: 'command', command: hookCommand(entry, verb), timeout: PRETOOL_TIMEOUT_S }],
+  }
+}
+
+/** TP-4256: the same check after each guarded call, so a change the call made is reported to the model. */
+function withPosttool(
+  hooks: Record<string, HookEntry[]>,
+  entry: string,
+  nonce?: string,
+): Record<string, HookEntry[]> {
+  if (nonce === undefined) return hooks
+  return { ...hooks, PostToolUse: [...(hooks.PostToolUse ?? []), leakGuardEntry(entry, 'posttool', nonce)] }
+}
+
 /**
  * The `--settings` file every spawned agent runs with. The leak guard's PreToolUse hook
  * (CC-270) goes to all of them. A print-mode run, given `permissionTimeoutSeconds`, also
@@ -197,7 +217,8 @@ const withoutUserSettings = (denies: string[]): Record<string, unknown> => ({
  * blocks for the verdict. Claude Code runs hook commands through a shell, and both paths
  * can contain spaces. `carried` is set for a launch that loads no user settings.
  * `selfGrant` lets the hook allow repo skill writes in that worktree (CC-694) while the
- * root and common dir still match the pin (CC-1200).
+ * root and common dir still match the pin (CC-1200). `integrityNonce` arms the shell-file
+ * check (TP-4256) on the guard's PreToolUse hook and on a PostToolUse twin.
  */
 export function buildHookSettings(
   entry: string,
@@ -205,6 +226,7 @@ export function buildHookSettings(
   carried?: CarriedUserSettings,
   agentId?: string,
   selfGrant?: SelfGrantPin,
+  integrityNonce?: string,
 ): Record<string, unknown> {
   const staleGuard: { UserPromptSubmit?: HookEntry[] } =
     agentId === undefined
@@ -223,18 +245,13 @@ export function buildHookSettings(
           ],
         }
   const pretool = [
-    {
-      matcher: PRETOOL_MATCHER,
-      hooks: [
-        { type: 'command', command: hookCommand(entry, 'leak-guard pretool'), timeout: PRETOOL_TIMEOUT_S },
-      ],
-    },
+    leakGuardEntry(entry, 'pretool', integrityNonce),
     ...(carried?.pretool ?? []),
     seatHookEntry(entry, 'pre'),
   ]
   const account = carried === undefined ? {} : withoutUserSettings(carried.denies)
-  if (permissionTimeoutSeconds === undefined)
-    return { ...account, hooks: { PreToolUse: pretool, ...seatHooks(entry, staleGuard, agentId) } }
+  const seat = withPosttool(seatHooks(entry, staleGuard, agentId), entry, integrityNonce)
+  if (permissionTimeoutSeconds === undefined) return { ...account, hooks: { PreToolUse: pretool, ...seat } }
   const deadline = Math.max(1, permissionTimeoutSeconds - HOOK_DEADLINE_MARGIN_S)
   const pinArgs =
     selfGrant === undefined
@@ -245,7 +262,7 @@ export function buildHookSettings(
     ...account,
     hooks: {
       PreToolUse: pretool,
-      ...seatHooks(entry, staleGuard, agentId),
+      ...seat,
       PermissionRequest: [
         { matcher: '*', hooks: [{ type: 'command', command, timeout: permissionTimeoutSeconds }] },
       ],
@@ -253,19 +270,41 @@ export function buildHookSettings(
   }
 }
 
-/** The owner's git-safety hook: the command's script, run by node or directly, ends in this path. */
-const GIT_SAFETY_COMMAND = /^(?:node\s+)?["']?[^\s"']*\/git-safety\/git-safety\.mjs["']?(?:\s|$)/
+/**
+ * The owner's git-safety hook: the command's script, run directly or by `node` (bare or an
+ * absolute path such as /usr/bin/node), ends in this path. A quoted path may hold spaces; a
+ * double-quoted one holds no backtick or parenthesis, so no command substitution rides along.
+ */
+const GIT_SAFETY_SCRIPT = String.raw`\/git-safety\/git-safety\.mjs`
+const GIT_SAFETY_COMMAND = new RegExp(
+  String.raw`^(?:(?:\/[^\s"']*\/)?node\s+)?` +
+    String.raw`(?:"[^"\x60()]*${GIT_SAFETY_SCRIPT}"|'[^']*${GIT_SAFETY_SCRIPT}'|[^\s"']*${GIT_SAFETY_SCRIPT})` +
+    String.raw`(?:\s|$)`,
+)
+
+const commandOf = (hook: unknown): string | undefined => {
+  const command =
+    typeof hook === 'object' && hook !== null ? (hook as { command?: unknown }).command : undefined
+  return typeof command === 'string' ? command : undefined
+}
 
 const isGitSafety = (hook: unknown): hook is Record<string, unknown> =>
-  typeof hook === 'object' &&
-  hook !== null &&
-  typeof (hook as { command?: unknown }).command === 'string' &&
-  (hook as { command: string }).command.match(GIT_SAFETY_COMMAND) !== null
+  commandOf(hook)?.match(GIT_SAFETY_COMMAND) != null
+
+/** A command naming the script in a form the match does not take would drop git-safety unseen. */
+function warnUncarried(hook: unknown): void {
+  const command = commandOf(hook)
+  if (command === undefined || !command.includes('git-safety.mjs') || isGitSafety(hook)) return
+  process.stderr.write(
+    `agent-chat: git-safety hook not carried into a worker launch, unrecognised form: ${command}\n`,
+  )
+}
 
 /** Each user PreToolUse entry with only its git-safety commands, and no entry that has none. */
 function gitSafetyEntries(pretool: unknown): HookEntry[] {
   if (!Array.isArray(pretool)) return []
   return pretool.flatMap((entry: { matcher?: unknown; hooks?: unknown } | null) => {
+    if (Array.isArray(entry?.hooks)) entry.hooks.forEach(warnUncarried)
     const hooks = Array.isArray(entry?.hooks) ? entry.hooks.filter(isGitSafety) : []
     if (hooks.length === 0) return []
     return [{ ...(typeof entry?.matcher === 'string' ? { matcher: entry.matcher } : {}), hooks }]
@@ -351,11 +390,26 @@ function realpathOrUndefined(dir: string): string | undefined {
   }
 }
 
+/**
+ * TP-4256 A3: what a writer passes when its files serve another host's broker (R1 boundary), so
+ * they carry no `--integrity`. A broker launch passes the ledger's admission instead.
+ */
+export const OFF_BROKER: unique symbol = Symbol('off-broker launch')
+
+/** The env the launched shell starts with, as far as the broker can know it: its own, under the plan's. */
+function launchEnv(plan: LaunchPlan): Record<string, string | undefined> {
+  const env: Record<string, string | undefined> = { ...process.env, ...plan.env }
+  for (const name of plan.unsetEnv ?? []) delete env[name]
+  return env
+}
+
+/** Returns what the ledger baselines; an `OFF_BROKER` launch records no startup files. */
 export function writeLaunchFiles(
   plan: LaunchPlan,
   config: Record<string, unknown>,
-  createdWorktree?: CreatedWorktree,
-): void {
+  createdWorktree: CreatedWorktree | undefined,
+  admission: LaunchAdmission | typeof OFF_BROKER,
+): LaunchWrite {
   const permissionTimeout = plan.args.includes('--settings') ? resolvePermissionHookTimeout() : undefined
   const settings = buildHookSettings(
     cliEntry(),
@@ -363,15 +417,120 @@ export function writeLaunchFiles(
     carriedUserSettings(plan),
     plan.agentId,
     selfGrantPinOf(plan, createdWorktree),
+    admission === OFF_BROKER ? undefined : admission.nonce,
   )
-  writePrivate(hookSettingsPath(plan.agentId), JSON.stringify(settings, null, 2))
-  writePrivate(mcpConfigPath(plan.agentId), JSON.stringify(config, null, 2))
-  writePrivate(planPath(plan.agentId), JSON.stringify(withSettings(plan), null, 2))
-  writePrivate(
-    relaunchScriptPath(plan.agentId),
-    relaunchScript(agentChatLauncher(), plan.agentId),
-    SCRIPT_MODE,
+  const files: [string, string, number?][] = [
+    [hookSettingsPath(plan.agentId), JSON.stringify(settings, null, 2)],
+    [mcpConfigPath(plan.agentId), JSON.stringify(config, null, 2)],
+    [planPath(plan.agentId), JSON.stringify(withSettings(plan), null, 2)],
+    [relaunchScriptPath(plan.agentId), relaunchScript(agentChatLauncher(), plan.agentId), SCRIPT_MODE],
+  ]
+  for (const [file, body, mode] of files) writePrivate(file, body, mode)
+  writeGitArtifacts(plan)
+  return {
+    startup: admission === OFF_BROKER ? {} : startupRecords(launchEnv(plan)),
+    files: files.map(([file]) => file),
+  }
+}
+
+const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+/** The leak guard a broker writes, for any node binary: armed with a nonce, or as an unwired broker wrote it. */
+interface Guard {
+  node: string
+  nonce?: string
+}
+
+function guardIn(entry: HookEntry | undefined, phase: 'pretool' | 'posttool'): Guard | undefined {
+  if (entry?.matcher !== PRETOOL_MATCHER || !Array.isArray(entry.hooks)) return undefined
+  const pattern = new RegExp(
+    `^'(/[^']*)' ${escapeRegExp(shellQuote(cliEntry()))} leak-guard ${phase}(?: --integrity '([0-9a-f]{64})')?$`,
   )
+  const match = pattern.exec(commandOf(entry.hooks[0]) ?? '')
+  if (match?.[1] === undefined) return undefined
+  return { node: match[1], ...(match[2] === undefined ? {} : { nonce: match[2] }) }
+}
+
+/** The pretool guard first, and its posttool twin under the same nonce exactly when it is armed. */
+function guardOf(settingsFile: string): Guard | undefined {
+  const hooks = (JSON.parse(fs.readFileSync(settingsFile, 'utf8')) as { hooks?: Record<string, unknown> })
+    .hooks
+  const pretool = guardIn((hooks?.PreToolUse as HookEntry[] | undefined)?.[0], 'pretool')
+  const post = hooks?.PostToolUse
+  const posttool = (Array.isArray(post) ? (post as HookEntry[]) : [])
+    .map(entry => guardIn(entry, 'posttool'))
+    .find(guard => guard !== undefined)
+  if (pretool === undefined) return undefined
+  if (pretool.nonce === undefined) return posttool === undefined ? pretool : undefined
+  return posttool?.nonce === pretool.nonce && posttool.node === pretool.node ? pretool : undefined
+}
+
+function namesSettings(plan: LaunchPlan, agentId: string): boolean {
+  const end = plan.args.indexOf('--')
+  const options = end === -1 ? plan.args : plan.args.slice(0, end)
+  const at = options.indexOf('--settings')
+  return plan.agentId === agentId && at !== -1 && options[at + 1] === hookSettingsPath(agentId)
+}
+
+const launchFilesOf = (agentId: string): string[] => [
+  hookSettingsPath(agentId),
+  mcpConfigPath(agentId),
+  planPath(agentId),
+  relaunchScriptPath(agentId),
+]
+
+const tampered = (file: string, field: string): Survivor => ({ intact: false, mismatch: { file, field } })
+
+/** The first check the launch files fail against what `writeLaunchFiles` writes, else their guard. */
+function launchFault(agentId: string): Survivor | Guard {
+  const missing = launchFilesOf(agentId).find(
+    file => !fs.lstatSync(file, { throwIfNoEntry: false })?.isFile(),
+  )
+  if (missing !== undefined) return tampered(missing, 'state')
+  const guard = parsed(() => guardOf(hookSettingsPath(agentId)))
+  if (guard === undefined) return tampered(hookSettingsPath(agentId), 'leak guard')
+  const plan = parsed(() => readPlanFile(planPath(agentId)))
+  if (plan === undefined || !namesSettings(plan, agentId)) return tampered(planPath(agentId), '--settings')
+  const launcher = { ...agentChatLauncher(), argv: (id: string) => [guard.node, cliEntry(), 'run-agent', id] }
+  if (fs.readFileSync(relaunchScriptPath(agentId), 'utf8') !== relaunchScript(launcher, agentId))
+    return tampered(relaunchScriptPath(agentId), 'sha256')
+  return guard
+}
+
+function parsed<T>(read: () => T): T | undefined {
+  try {
+    return read()
+  } catch {
+    return undefined
+  }
+}
+
+/** A file whose content and inode were both last changed before `mark`; none is, without a mark. */
+function changedBefore(file: string, mark: number | undefined): boolean {
+  const stat = fs.statSync(file)
+  return mark !== undefined && stat.mtimeMs < mark && stat.ctimeMs < mark
+}
+
+/**
+ * TP-4341: the launch an agent that outlived its broker is running, checked against what a broker
+ * writes. Undefined when this broker never wrote one for it (a hand-started or remote agent). An
+ * unarmed guard is a launch an unwired broker wrote only while every file predates `wiredSince`,
+ * the first wired start; one touched since then had its nonce stripped.
+ */
+export function survivingLaunch(agentId: string, wiredSince: number | undefined): Survivor | undefined {
+  if (!fs.existsSync(agentDir(agentId))) return undefined
+  const fault = launchFault(agentId)
+  if ('intact' in fault) return fault
+  const files = launchFilesOf(agentId)
+  if (fault.nonce === undefined) {
+    const late = files.find(file => !changedBefore(file, wiredSince))
+    return late === undefined ? { intact: true, startup: {}, files } : tampered(late, 'unarmed since wiring')
+  }
+  const plan = readPlanFile(planPath(agentId))
+  return { intact: true, nonce: fault.nonce, startup: startupRecords(launchEnv(plan)), files }
+}
+
+function writeGitArtifacts(plan: LaunchPlan): void {
   const hooksDir = hooksDirOf(plan.env)
   if (hooksDir === undefined) return
   writeGitHooks(hooksDir, { ...defaultScanInputs(), probe: probeScanner })

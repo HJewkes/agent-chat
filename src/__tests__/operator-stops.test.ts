@@ -16,6 +16,7 @@ import {
 import type { MachineStopReadings } from '../agents/seats/stops.js'
 import { liveStopInputs, machineStatusReport } from '../cli/verbs/machine.js'
 import { configPath, home, logPath, operatorHoldPath } from '../paths.js'
+import { CLEAR_HEADROOM } from './helpers/headroom.js'
 
 /**
  * Every hold, lift, stop-file and owner-stop case runs through the live readers (`liveStopInputs`,
@@ -41,7 +42,14 @@ const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as {
  * CC-1363: readings under every machine-stop limit, so `stopped` comes from the fixtures and never
  * from the host's load, memory, swap or pressure. Memory reads 100% free so it clears `TRIPWIRE` too.
  */
-const CALM: MachineStopReadings = { memoryFreePercent: 100, load5: 0, swapUsedPercent: 0, pressureLevel: 1 }
+const CALM: MachineStopReadings = {
+  memoryFreePercent: 100,
+  load5: 0,
+  swapUsedPercent: 0,
+  pressureLevel: 1,
+  cpuPressurePercent: 0,
+  headroom: CLEAR_HEADROOM,
+}
 const liveInputs = (now: Date): StopInputs => liveStopInputs(now, CALM)
 
 /** A memory-stop limit every real host breaches, so a call that reads the host's readings stops everywhere. */
@@ -733,19 +741,71 @@ describe('machine stop readings and output', () => {
     seatNames: () => {
       throw new Error('no seats/')
     },
-    readings: { memoryFreePercent: 80, load5: 4, swapUsedPercent: 10, pressureLevel: 1 },
+    readings: {
+      memoryFreePercent: 80,
+      load5: 4,
+      swapUsedPercent: 10,
+      pressureLevel: 1,
+      cpuPressurePercent: 0,
+      headroom: CLEAR_HEADROOM,
+    },
     machineStop: null,
     ...over,
   })
 
   it('reports the machine stop reason beside the readings', () => {
-    const readings = { memoryFreePercent: 80, load5: 40, swapUsedPercent: 10, pressureLevel: 1 }
+    const readings = {
+      memoryFreePercent: 80,
+      load5: 40,
+      swapUsedPercent: 10,
+      pressureLevel: 1,
+      cpuPressurePercent: 0,
+      headroom: CLEAR_HEADROOM,
+    }
     const machineStop = { ...readings, reason: 'machine under pressure: load5 40 (limit 28)' }
 
     const stopped = machineStopStatus(inputs({ readings, machineStop }))
 
     expect(stopped.stopped).toBe(true)
     expect(stopped.machine).toEqual({ ...readings, stop: 'machine under pressure: load5 40 (limit 28)' })
+  })
+
+  it('prints CPU pressure on the readings line, and ? when it is unread (CC-1670)', () => {
+    const readings = {
+      memoryFreePercent: 80,
+      load5: 4,
+      swapUsedPercent: 10,
+      pressureLevel: 1,
+      headroom: CLEAR_HEADROOM,
+    }
+    const read = machineStatusReport(inputs({ readings: { ...readings, cpuPressurePercent: 2.4 } }), false)
+    const unread = machineStatusReport(inputs({ readings: { ...readings, cpuPressurePercent: null } }), false)
+
+    expect(read.lines).toContain(
+      'readings: memory 80% free, load5 4, swap 10% used, pressure level 1, CPU pressure 2.4%, /tmp inodes 13%, /tmp bytes 20%, disk 40%',
+    )
+    expect(unread.lines).toContain(
+      'readings: memory 80% free, load5 4, swap 10% used, pressure level 1, CPU pressure ?%, /tmp inodes 13%, /tmp bytes 20%, disk 40%',
+    )
+  })
+
+  it('prints each headroom reading, and ? for one that failed (CC-1265)', () => {
+    const readings = {
+      memoryFreePercent: 80,
+      load5: 4,
+      swapUsedPercent: 10,
+      pressureLevel: 1,
+      cpuPressurePercent: 2,
+      headroom: {
+        ...CLEAR_HEADROOM,
+        tmp_inodes: { usedPercent: 82 },
+        disk_bytes: { error: 'statfs /: boom' },
+      },
+    }
+
+    const report = machineStatusReport(inputs({ readings }), false)
+
+    expect(report.lines).toContainEqual(expect.stringContaining('/tmp inodes 82%, /tmp bytes 20%, disk ?%'))
   })
 
   it('reports a clear machine with every list empty and the readings', () => {
@@ -756,7 +816,15 @@ describe('machine stop readings and output', () => {
       stopped: false,
       holds: [],
       ownerStops: [],
-      machine: { memoryFreePercent: 80, load5: 4, swapUsedPercent: 10, pressureLevel: 1, stop: null },
+      machine: {
+        memoryFreePercent: 80,
+        load5: 4,
+        swapUsedPercent: 10,
+        pressureLevel: 1,
+        cpuPressurePercent: 0,
+        headroom: CLEAR_HEADROOM,
+        stop: null,
+      },
       errors: [],
     })
   })

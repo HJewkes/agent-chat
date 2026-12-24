@@ -1,5 +1,5 @@
 import { brokerHost, isLocalHost } from '../broker/host-guard.js'
-import { resolveMachines } from '../config.js'
+import { knownMachineAliases } from './machine-registry.js'
 import {
   remotePathBlocker,
   resolveDestination,
@@ -25,6 +25,7 @@ import {
   isInteractiveSurface,
   type AgentIdentity,
   type HostProbe,
+  type HostProbeMissing,
   type IsolationName,
   type RemoteLaunch,
   type Subscription,
@@ -51,7 +52,8 @@ import {
 } from './teleport-appendix.js'
 import { successorProvenance } from './spawn-provenance.js'
 import type { AccountTarget } from './account-move.js'
-import { childConfigDir } from './config-dir.js'
+import { childConfigDir, launchAccount } from './config-dir.js'
+import { machineLeastUsedDir, successorAccount, type SuccessorAccount } from './least-used-seat.js'
 import {
   ACCOUNT_MOVE_PREAMBLE,
   accountLabel,
@@ -309,6 +311,13 @@ const withCarried = (profile: AgentProfile, carried: CarriedFlags): AgentProfile
   ...(profile.model === '' && carried.model !== undefined ? { model: carried.model } : {}),
 })
 
+/**
+ * CC-1611: a `spawned` subscription is not carried. The successor starts with no spawns of its own, and
+ * carrying the rule kept the pre-CC-1500 spawn-time opt-in alive in every later generation of a seat.
+ */
+const carriedSubscriptions = (subscriptions: Subscription[]): Subscription[] =>
+  subscriptions.filter(sub => !('spawnedBy' in sub.selector))
+
 /** CC-881: a reported host that is not the broker's; its pid and its terminal are that host's to act on. */
 const onAnotherHost = (subject: TeleportSubject): boolean =>
   subject.host !== undefined && !isLocalHost(subject.host)
@@ -340,7 +349,10 @@ export function refused(
   return { ok: false, reason }
 }
 
-type Route = ({ ok: true } & Destination) | { ok: false; reason: string }
+/** A destination, with the workspace a return leg goes back to when its landing dir is missing here (CC-1646). */
+type Routed = Destination & { cwd?: string }
+
+type Route = ({ ok: true } & Routed) | { ok: false; reason: string }
 
 /** CC-951: fail closed on a path a launcher would otherwise be handed unchecked. */
 const launchPathsBlocker = (cwd: string, configDir: string | undefined): string | undefined =>
@@ -353,6 +365,8 @@ export interface LauncherAnswer {
   reason?: string
   /** CC-1472: a probe's verdict on the session it was asked to resume. */
   transcript?: { path: string; found: boolean }
+  /** CC-1646: the probed path that does not exist on the launcher's machine. */
+  missing?: HostProbeMissing
 }
 
 /** CC-951: the host launchers connected to this broker, as teleport uses them. */
@@ -360,11 +374,16 @@ export interface LauncherSite {
   launchers(): ConnectedLauncher[]
   /** The surfaces the named machine's launcher said it can open. */
   surfacesOn(host: string): readonly SurfaceName[]
+  /** CC-1646: the landing dir the named machine's launcher announced, if any. */
+  landingOn?(host: string): string | undefined
   probe(host: string, probe: HostProbe): Promise<LauncherAnswer>
   launch(host: string, launch: RemoteLaunch): Promise<LauncherAnswer>
   /** CC-1472: through the launcher's spawn executor, which a host resume needs for `--resume`; teleport never calls it. */
   spawn?(host: string, launch: RemoteLaunch, timeoutMs?: number): Promise<LauncherAnswer>
 }
+
+/** CC-1646: how far back a chain is searched for the workspace it left. */
+const MAX_CHAIN_HOPS = 16
 
 const NO_LAUNCHERS: LauncherSite = {
   launchers: () => [],
@@ -390,6 +409,7 @@ function routeFor(
   isolation: string,
   configDir: string | undefined,
   launchers: ConnectedLauncher[],
+  originCwd: () => string | undefined,
 ): Route {
   const { subject } = req
   const resolved = resolveDestination({
@@ -397,7 +417,7 @@ function routeFor(
     callerHost: subject.host as string,
     brokerHost: brokerHost(),
     launchers,
-    aliases: resolveMachines(),
+    aliases: knownMachineAliases(),
   })
   if (!resolved.ok) return resolved
   const { site, host } = resolved.destination
@@ -415,9 +435,15 @@ function routeFor(
     }
   // A launcher checks its own machine in `probeLauncher`; only this host's disk can be read here.
   const missing = site === 'launcher' ? undefined : missingHere(subject.cwd, configDir)
-  if (missing !== undefined) return { ok: false, reason: `${missing} does not exist on ${host}` }
-  return { ok: true, ...resolved.destination }
+  if (missing === undefined) return { ok: true, ...resolved.destination }
+  const origin = fs.existsSync(subject.cwd) ? undefined : originCwd()
+  if (origin === undefined || missingHere(origin, configDir) !== undefined)
+    return { ok: false, reason: `${missing} does not exist on ${host}${neitherNote(subject.cwd, origin)}` }
+  return { ok: true, ...resolved.destination, cwd: origin }
 }
+
+const neitherNote = (landing: string, origin: string | undefined): string =>
+  origin === undefined ? '' : `, nor does ${origin}, where its chain began before landing in ${landing}`
 
 /** What teleport borrows from the supervisor: process control and the launch path. */
 export interface TeleportHost {
@@ -503,7 +529,30 @@ interface Pending {
   seatRenderedAt?: Date
   /** CC-892: the checked account move, which `finish` carries out end-first. */
   account?: PendingMove
+  /** CC-1646: the launcher's landing dir, when the predecessor's cwd is missing on its machine. */
+  landedCwd?: string
+  /** CC-894: a `least-used` seat's successor starts on this account rather than its predecessor's. */
+  leastUsed?: SuccessorAccount
 }
+
+interface ProbePaths {
+  cwd: string
+  configDir: string | undefined
+}
+
+/** A return leg records only where it landed: its `subject.cwd` is a landing dir, not a workspace to go back to. */
+const landedMeta = (left: string, landed: string, returning: boolean): Record<string, string> =>
+  returning ? { landed_cwd: landed } : { origin_cwd: left, landed_cwd: landed }
+
+const returnNote = (origin: string): string =>
+  `Your predecessor's landing dir does not exist here, so you were launched in ${origin}, the working directory your chain left.`
+
+/** CC-1646: the cwd the successor runs in at the destination, or why it cannot run there. */
+type Placement = { cwd: string } | { reason: string }
+
+const landingNote = (origin: string, landed: string, host: string): string =>
+  `Your predecessor's working directory ${origin} does not exist on ${host}, so you were launched in ` +
+  `${landed}, that machine's landing dir. ${origin} is recorded on the handoff as origin_cwd.`
 
 /** CC-892: an account move that passed every check in `begin`. */
 interface PendingMove {
@@ -520,18 +569,22 @@ type Refusal = { ok: false; reason: string }
 interface Placed {
   identity: AgentIdentity
   configDir: string | undefined
-  route: Destination
+  route: Routed
   move: PendingMove | undefined
 }
 
 /** What `begin` knows once every refusal it can make has passed. */
 interface Cleared {
   identity: AgentIdentity
-  route: Destination
+  route: Routed
   move: PendingMove | undefined
   config: TeleportConfig
   remote: boolean
   worker: boolean
+  /** CC-1646: the cwd the successor runs in, when it is not the predecessor's. */
+  landed: string | undefined
+  /** CC-894: the account a `least-used` seat's successor starts on. */
+  leastUsed: SuccessorAccount | undefined
 }
 
 /** What the handoff write hands the pending entry. */
@@ -592,6 +645,8 @@ const TELEPORT_SHEPHERD_MS = 5_000
 export interface SeatHandoffDeps extends SeatTeleportDeps {
   /** TP-1600 e: where a seat successor's state section is read from; unset reads the broker's own. */
   stateSources?: (seat: string, shepherd: SeatTeleportDeps['shepherd']) => SeatStateSources
+  /** CC-894: the least-used account a declaring seat's successor starts on; unset reads this machine's. */
+  leastUsedDir?: (preferDir: string | undefined) => string | undefined
 }
 
 export const defaultSeatTeleportDeps = (): SeatHandoffDeps => ({
@@ -608,8 +663,11 @@ export class Teleport {
   private readonly arrivals = new Map<string, Arrival>()
   /** CC-951: requests past preflight and not yet pending or refused. */
   private readonly starting = new Set<string>()
-  /** CC-892: what a moved session in a pane is told once it attaches, since a resumed pane gets no prompt. */
-  private readonly moveNotes = new Map<string, { name: string; note: string }>()
+  /**
+   * What a successor is told once it attaches: a moved session in a pane, since a resumed pane gets no
+   * prompt (CC-892), and one landed outside its predecessor's cwd (CC-1646).
+   */
+  private readonly attachNotes = new Map<string, { name: string; note: string }>()
   private readonly unwatch: () => void
 
   constructor(
@@ -625,15 +683,15 @@ export class Teleport {
       if (row.kind !== 'agent_attached' || row.ref === undefined) return
       this.closeLanding(row.ref)
       this.arrivals.get(row.ref)?.settle(undefined)
-      this.tellMoved(row.ref)
+      this.tellAttached(row.ref)
     })
   }
 
   /** Told after the append that announced the attach, not inside it. */
-  private tellMoved(agentId: string): void {
-    const pending = this.moveNotes.get(agentId)
+  private tellAttached(agentId: string): void {
+    const pending = this.attachNotes.get(agentId)
     if (pending === undefined) return
-    this.moveNotes.delete(agentId)
+    this.attachNotes.delete(agentId)
     setImmediate(() => this.tell(pending.name, pending.note))
   }
 
@@ -671,10 +729,14 @@ export class Teleport {
     if ('reason' in placed) return placed
     const { identity, configDir, route, move } = placed
     const remote = onAnotherHost(subject)
+    const leastUsed =
+      move === undefined && !remote && route.site !== 'launcher'
+        ? this.leastUsedSuccessor(subject.name, configDir)
+        : undefined
     const config = this.configFor(req, identity, route)
     if ('reason' in config) return config
-    const blocked = await this.blockedAt(subject, route, config.surface, configDir)
-    if (blocked !== undefined) return blocked
+    const landing = await this.landingFor(subject, route, config.surface, leastUsed?.dir ?? configDir)
+    if ('reason' in landing) return landing
     const worker = recordedRole(this.core.agents.spawnMeta(subject.agentId)) === 'worker'
     if (worker && req.remoteControl === true)
       return refused(
@@ -682,7 +744,7 @@ export class Teleport {
         'config',
         `${subject.name} is a worker, so its successor cannot run with Remote Control; only a coordinator may`,
       )
-    return { identity, route, move, config, remote, worker }
+    return { identity, route, move, config, remote, worker, landed: landing.landed, leastUsed }
   }
 
   private placeFor(req: TeleportRequest): Placed | Refusal {
@@ -690,7 +752,9 @@ export class Teleport {
     const identity = this.core.agents.get(subject.agentId)
     if (!identity) return refused(subject, 'identity', `no durable identity for ${subject.agentId}`)
     const { configDir } = this.configDirOf(subject)
-    const route = routeFor(req, identity.isolation, configDir, this.hosts.launchers())
+    const route = routeFor(req, identity.isolation, configDir, this.hosts.launchers(), () =>
+      this.chainOriginCwd(subject.agentId),
+    )
     if (!route.ok) return refused(subject, 'route', `${route.reason}. ${subject.name} was not ended.`)
     const move = req.account === undefined ? undefined : this.accountMove(req, route, req.account)
     if (move !== undefined && 'reason' in move) return refused(subject, 'account', move.reason)
@@ -716,30 +780,39 @@ export class Teleport {
     return 'error' in config ? refused(subject, 'config', config.error) : config
   }
 
-  private async blockedAt(
+  /** Asks the destination whether it can run the successor, and where it would land there. */
+  private async landingFor(
     subject: TeleportSubject,
-    route: Destination,
+    route: Routed,
     surface: SurfaceName,
     configDir: string | undefined,
-  ): Promise<Refusal | undefined> {
-    const impossible = await this.blockerAt(route, surface, { cwd: subject.cwd, configDir })
-    if (impossible !== undefined) return this.cannotComplete(subject, impossible)
+  ): Promise<{ landed: string | undefined } | Refusal> {
+    const placed = await this.blockerAt(route, surface, { cwd: route.cwd ?? subject.cwd, configDir })
+    if ('reason' in placed) return this.cannotComplete(subject, placed.reason)
     const gone = route.site === 'launcher' ? this.goneDuringCheck(subject) : undefined
-    return gone === undefined ? undefined : refused(subject, 'blocker', gone)
+    if (gone !== undefined) return refused(subject, 'blocker', gone)
+    return { landed: placed.cwd === subject.cwd ? undefined : placed.cwd }
   }
 
   /** Writes the handoff and holds the entry pending, the first step that cannot be refused after. */
   private enter(req: TeleportRequest, restated: string[], cleared: Cleared): Pending {
     const { subject } = req
+    const { route, move, landed } = cleared
     const descendantId = newMsgId()
     const read = readOnce(this.readArgv)
-    const handoffId = this.recordHandoff(req, descendantId, restated, cleared.move)
+    const handoffId = this.recordHandoff(req, descendantId, restated, cleared)
     const entry = this.pendingEntry(req, { descendantId, handoffId, restated, read }, cleared)
     this.pending.set(subject.agentId, entry)
+    if (landed !== undefined)
+      this.attachNotes.set(descendantId, {
+        name: subject.name,
+        note: route.cwd === undefined ? landingNote(subject.cwd, landed, route.host) : returnNote(landed),
+      })
     logEvent('teleport_started', {
       name: subject.name,
       from: subject.agentId,
       to: descendantId,
+      ...(move === undefined ? {} : { account_by: move.by }),
       ...(req.reason === undefined ? {} : { reason: req.reason }),
     })
     return entry
@@ -749,20 +822,22 @@ export class Teleport {
     req: TeleportRequest,
     descendantId: string,
     restated: string[],
-    move: PendingMove | undefined,
+    { route, move, landed }: Cleared,
   ): number {
+    const { subject } = req
     // Stored verbatim, and the broker templates nothing: the moment it does, a
     // handoff becomes a form to fill in and stops being what the session knew.
     return this.core.append({
       kind: 'agent_handoff',
-      actor: req.subject.name,
-      ref: req.subject.agentId,
+      actor: subject.name,
+      ref: subject.agentId,
       body: req.handoff,
       meta: {
         successor: descendantId,
         ...(req.reason === undefined ? {} : { reason: req.reason }),
         ...(restated.length === 0 ? {} : { questions: restated.join(',') }),
-        ...(move === undefined ? {} : { account_to: move.to.dir }),
+        ...(move === undefined ? {} : { account_to: move.to.dir, account_by: move.by }),
+        ...(landed === undefined ? {} : landedMeta(subject.cwd, landed, route.cwd !== undefined)),
       },
     }).id
   }
@@ -770,7 +845,7 @@ export class Teleport {
   private pendingEntry(
     req: TeleportRequest,
     { descendantId, handoffId, restated, read }: Started,
-    { identity, route, move, config, remote, worker }: Cleared,
+    { identity, route, move, config, remote, worker, landed, leastUsed }: Cleared,
   ): Pending {
     const { subject } = req
     return {
@@ -801,6 +876,8 @@ export class Teleport {
       inboxThrough: this.inboxCursor(subject.name),
       ...(req.reason === undefined ? {} : { reason: req.reason }),
       ...(move === undefined ? {} : { account: move }),
+      ...(landed === undefined ? {} : { landedCwd: landed }),
+      ...(leastUsed === undefined ? {} : { leastUsed }),
     }
   }
 
@@ -859,27 +936,63 @@ export class Teleport {
    * CC-880/CC-951: why the destination cannot run this successor, asked before anyone is ended.
    * The caller checks its own host; a launcher is asked about its machine's paths and surfaces.
    */
-  private async blockerAt(
-    route: Destination,
-    surface: SurfaceName,
-    paths: { cwd: string; configDir: string | undefined },
-  ): Promise<string | undefined> {
-    if (route.site === 'caller') return undefined
-    if (route.site === 'broker') return this.host.surfaceBlocker(surface)
+  private async blockerAt(route: Destination, surface: SurfaceName, paths: ProbePaths): Promise<Placement> {
+    const here = { cwd: paths.cwd }
+    if (route.site === 'caller') return here
+    const blocked =
+      route.site === 'broker' ? this.host.surfaceBlocker(surface) : this.launcherBlocker(route, surface)
+    if (blocked !== undefined) return { reason: blocked }
+    return route.site === 'broker' ? here : this.probeLauncher(route.host, surface, paths)
+  }
+
+  private launcherBlocker(route: Destination, surface: SurfaceName): string | undefined {
     const platformBlock =
       route.platform === undefined ? undefined : surfaceBlockerFor(surface, route.platform)
     if (platformBlock !== undefined) return platformBlock
     if (!this.hosts.surfacesOn(route.host).includes(surface))
       return `the launcher on ${route.host} cannot open a ${surface} surface`
+    return undefined
+  }
+
+  /** CC-1646: a cwd missing on the launcher's machine falls back to the landing dir it announced. */
+  private async probeLauncher(host: string, surface: SurfaceName, paths: ProbePaths): Promise<Placement> {
+    const answer = await this.probeAt(host, surface, paths)
+    if (answer.ok) return { cwd: paths.cwd }
+    const reason = answer.reason ?? `the launcher on ${host} refused`
+    const landing = answer.missing === 'cwd' ? this.hosts.landingOn?.(host) : undefined
+    if (landing === undefined || landing === paths.cwd) return { reason }
+    const landed = await this.probeAt(host, surface, { ...paths, cwd: landing })
+    if (landed.ok) return { cwd: landing }
+    return { reason: `${reason}, and its landing dir ${landing}: ${landed.reason ?? 'refused'}` }
+  }
+
+  private probeAt(host: string, surface: SurfaceName, paths: ProbePaths): Promise<LauncherAnswer> {
     const badPath = launchPathsBlocker(paths.cwd, paths.configDir)
-    if (badPath !== undefined) return badPath
+    if (badPath !== undefined) return Promise.resolve({ ok: false, reason: badPath })
     const probe: HostProbe = {
       cwd: paths.cwd,
       surface,
       ...(paths.configDir ? { configDir: paths.configDir } : {}),
     }
-    const answer = await this.hosts.probe(route.host, probe)
-    return answer.ok ? undefined : (answer.reason ?? `the launcher on ${route.host} refused`)
+    return this.hosts.probe(host, probe)
+  }
+
+  /**
+   * CC-1646 D2: the workspace this chain left when a handoff landed it in a launcher's landing dir,
+   * found by walking `teleport_from` back to the nearest handoff that recorded one.
+   */
+  private chainOriginCwd(agentId: string): string | undefined {
+    let id = agentId
+    for (let hops = 0; hops < MAX_CHAIN_HOPS; hops++) {
+      const from = this.core.agents.get(id)?.teleportFrom
+      if (from === undefined) return undefined
+      const handoff = this.core.events
+        .agentEventsFor(from)
+        .findLast(row => row.kind === 'agent_handoff' && row.meta.successor === id)
+      if (handoff?.meta.origin_cwd !== undefined) return handoff.meta.origin_cwd
+      id = from
+    }
+    return undefined
   }
 
   /** CC-863: the handoff is already stored when this runs, so a failed read drops the cursor and never the teleport. */
@@ -1427,8 +1540,9 @@ export class Teleport {
     if (launch.successorFirst === true) return this.awaitRemoteSuccessor(entry, input)
     // CC-913: written once the predecessor is gone, not at the report: until its own connection
     // drops it may still be kept (`landFailed`), and a stand-down row reads as superseded for good.
-    await this.waitForNameFree(subject.name)
+    const freed = await this.waitForNameFree(subject.name)
     if (entry.landFailed === true) return void this.pending.delete(subject.agentId)
+    if (!freed) return this.nameHeld(entry, input)
     this.core.append({ kind: 'agent_stood_down', actor: subject.name, ref: subject.agentId })
     this.core.append({
       kind: 'agent_retired',
@@ -1439,6 +1553,21 @@ export class Teleport {
     })
     this.pending.delete(subject.agentId)
     this.completed(entry, { remote: true })
+  }
+
+  /**
+   * CC-1720: the predecessor's connection outlived the name wait, so it is still running and its
+   * successor never attached. Retiring it here lost an agent; it keeps its seat as on `landFailed`,
+   * and the closed landing refuses the helper's late report.
+   */
+  private nameHeld(entry: Pending, input: RelaunchInput): void {
+    this.closeLanding(entry.descendantId)
+    const waited = NAME_FREE_TIMEOUT_MS / 1000
+    this.keepPredecessor(
+      entry,
+      input,
+      `its connection was still open ${waited}s after the successor was armed`,
+    )
   }
 
   /**
@@ -1516,7 +1645,7 @@ export class Teleport {
     })
     // Headless reads the note as its first turn; a resumed pane opens with no prompt at all.
     if (isInteractiveSurface(input.surface))
-      this.moveNotes.set(entry.descendantId, { name: subject.name, note })
+      this.attachNotes.set(entry.descendantId, { name: subject.name, note })
     return input
   }
 
@@ -1584,18 +1713,17 @@ export class Teleport {
     const { subject } = entry
     const previous = this.core.agents.spawnMeta(subject.agentId)
     const generation = Number.parseInt(previous.generation ?? '1', 10)
-    const { configDir, unset } =
-      resume === undefined
-        ? this.configDirOf(subject)
-        : { configDir: childConfigDir(resume.target), unset: resume.target.unset === true }
+    const { configDir, unset } = this.successorDir(entry, resume)
+    const accountFrom = resume?.movedFrom?.dir ?? entry.leastUsed?.from
     // CC-951: a remote predecessor's pane is on its own host, so a successor launched here opens fresh.
     const anchor = landsBesidePredecessor(entry) ? subject.anchor : undefined
+    const subscriptions = carriedSubscriptions(subject.subscriptions)
     return {
       agentId: entry.descendantId,
       name: subject.name,
       profile: withCarried(entry.profile, entry.carried),
       brief,
-      cwd: entry.inherited?.allocation.cwd ?? subject.cwd,
+      cwd: entry.landedCwd ?? entry.inherited?.allocation.cwd ?? subject.cwd,
       surface: entry.surface,
       preamble: resume === undefined ? TELEPORT_PREAMBLE : ACCOUNT_MOVE_PREAMBLE,
       meta: {
@@ -1612,7 +1740,8 @@ export class Teleport {
         generation: String((Number.isFinite(generation) ? generation : 1) + 1),
         // CC-915: the session-origin reader sees only this row, and the successor keeps the tree and task.
         ...successorProvenance(this.core.agents.get(subject.agentId)),
-        ...(resume?.movedFrom === undefined ? {} : { account_from: resume.movedFrom.dir }),
+        // CC-892 d: `account_from` makes the seat file follow the successor's account.
+        ...(accountFrom === undefined ? {} : { account_from: accountFrom }),
       },
       ...(resume === undefined ? {} : { resumeSession: resume.sessionId }),
       ...(configDir ? { configDir } : {}),
@@ -1621,12 +1750,29 @@ export class Teleport {
       ...(entry.carried.channels.length > 0 ? { channels: entry.carried.channels } : {}),
       ...(entry.carried.permissionMode === undefined ? {} : { permissionMode: entry.carried.permissionMode }),
       ...(subject.tags.length > 0 ? { tags: subject.tags } : {}),
-      ...(subject.subscriptions.length > 0 ? { subscriptions: subject.subscriptions } : {}),
+      ...(subscriptions.length > 0 ? { subscriptions } : {}),
       ...(anchor === undefined ? {} : { anchor }),
       ...(paneFree ? { reuseAnchor: true } : {}),
       ...(entry.inherited === undefined ? {} : { inherited: entry.inherited }),
       ...(entry.inherited === undefined ? {} : { inheritedFrom: subject.agentId }),
     }
+  }
+
+  /** An account move resumes on its target, a `least-used` seat on its pick, every other successor where it was. */
+  private successorDir(entry: Pending, resume?: ResumeOn): { configDir: string | undefined; unset: boolean } {
+    if (resume !== undefined)
+      return { configDir: childConfigDir(resume.target), unset: resume.target.unset === true }
+    if (entry.leastUsed !== undefined) {
+      const account = launchAccount(entry.leastUsed.dir)
+      return { configDir: childConfigDir(account), unset: account.unset === true }
+    }
+    return this.configDirOf(entry.subject)
+  }
+
+  /** CC-894: read at teleport time, so the successor starts wherever usage is lowest then. */
+  private leastUsedSuccessor(name: string, configDir: string | undefined): SuccessorAccount | undefined {
+    const seatFile = readSeatFile(this.seatTeleport.autonomyRoot, name)
+    return successorAccount(seatFile, configDir, this.seatTeleport.leastUsedDir ?? machineLeastUsedDir)
   }
 
   /**
@@ -1728,16 +1874,17 @@ export class Teleport {
    * Registration is what holds a name, and the descendant registers under the
    * predecessor's own name. Racing that would hit the same-agentId takeover path
    * or a flat "held by another session" — so this waits for presence to end
-   * rather than assuming a signal is instant. Timing out is not fatal: the
-   * launch proceeds and the descendant's own registration reports the collision.
+   * rather than assuming a signal is instant. False once it timed out; each
+   * caller decides whether a predecessor still connected keeps its seat.
    */
-  private async waitForNameFree(name: string): Promise<void> {
+  private async waitForNameFree(name: string): Promise<boolean> {
     const deadline = Date.now() + NAME_FREE_TIMEOUT_MS
     while (Date.now() < deadline) {
-      if (this.core.registry.connFor(name) === undefined) return
+      if (this.core.registry.connFor(name) === undefined) return true
       await sleep(NAME_FREE_POLL_MS)
     }
     logEvent('teleport_name_held', { name, waitedMs: NAME_FREE_TIMEOUT_MS })
+    return false
   }
 
   /** CC-402: a command typed while the predecessor still owns the pane is swallowed, so wait for its pid to exit. */
@@ -1766,7 +1913,7 @@ export class Teleport {
     for (const agentId of [...this.landings.keys()]) this.closeLanding(agentId)
     for (const arrival of this.arrivals.values()) clearTimeout(arrival.timer)
     this.arrivals.clear()
-    this.moveNotes.clear()
+    this.attachNotes.clear()
     this.unwatch()
   }
 }

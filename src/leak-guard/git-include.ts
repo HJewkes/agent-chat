@@ -1,7 +1,6 @@
-import { spawnSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
-import { ALIAS_TIMEOUT_MS, withOverrides, type Overrides } from './git-alias.js'
+import { spawnGitBounded, withOverrides, type Overrides } from './git-alias.js'
 
 /**
  * Reads the config files a git command pulls in with `-c include.path` or `includeIf.*.path`
@@ -13,7 +12,7 @@ import { ALIAS_TIMEOUT_MS, withOverrides, type Overrides } from './git-alias.js'
 /** Whether the files the command's own `-c` and `--config-env` include may set core.hooksPath. */
 export type ReadIncludedHooksPath = (dir: string, globals: readonly string[], env: Overrides) => boolean
 
-const INCLUDE_KEY = /^include(?:if\..*)?\.path$/i
+export const INCLUDE_KEY = /^include(?:if\..*)?\.path$/i
 // The agent's own hooks path arrives as command-scope config too, so the lookup runs without it.
 const GUARD_VARS = /^GIT_CONFIG_(?:COUNT|KEY_\d+|VALUE_\d+|PARAMETERS)$/
 const CONFIG_ENV_OPT = '--config-env='
@@ -63,13 +62,7 @@ function includeFiles(params: readonly string[], env: NodeJS.ProcessEnv): string
 
 /** Exit 1 with no output is a clean read; a timeout, a failure or a command-scope value is not. */
 function readsHooksPath(args: readonly string[], dir: string, env: NodeJS.ProcessEnv): boolean {
-  const run = spawnSync('git', args, {
-    cwd: dir,
-    env,
-    encoding: 'utf8',
-    timeout: ALIAS_TIMEOUT_MS,
-    stdio: ['ignore', 'pipe', 'ignore'],
-  })
+  const run = spawnGitBounded(args, dir, env)
   if (run.status === 1 && run.stdout === '') return false
   return run.status !== 0 || run.stdout.split('\n').some(line => line.startsWith('command\t'))
 }

@@ -1,3 +1,4 @@
+import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import {
@@ -7,9 +8,11 @@ import {
   type RunAgentOptions,
 } from '@titan-design/agent-surface'
 import { withShimOnPath, writeGhShim } from '../gh-shim/install.js'
+import { gitMirrorDirFor } from '../leak-guard/git-mirror.js'
 import { GIT_SHIM_DIR_ENV } from '../leak-guard/git-shim.js'
-import { agentDir, distDir, ghShimDir, home } from '../paths.js'
-import { pinGitProtocols } from '../git.js'
+import { removeGhWriteKey, writeGhWriteKey } from '../gh-shim/write-key.js'
+import { agentDir, distDir, ghShimDir, ghWriteKeysDir, home } from '../paths.js'
+import { pinnedGitEnv } from '../git.js'
 import { agentEnv, type AgentEnvOptions } from './agent-env.js'
 import { resolveBasePath } from './base-path.js'
 import { recordClaudeBin, resolveClaudeBin } from './claude-bin.js'
@@ -31,6 +34,8 @@ import { readLaunchPlan } from './launch-files.js'
 import { holderOf } from './launch-guard.js'
 import { continueStarted } from './launch-plan.js'
 import { findTranscript } from './transcript.js'
+import { INTEGRITY_MODE } from '../broker/integrity-wired.js'
+import { askBroker, RELAUNCH_REFUSED_EXIT, relaunchRefusal, type AskRelaunch } from './relaunch-integrity.js'
 import { reviewerScratchDir, withScratchAddDir } from './reviewer-tree.js'
 
 /**
@@ -50,7 +55,12 @@ function withGhShim(env: Record<string, string>): Record<string, string> {
   try {
     return withShimOnPath(
       env,
-      writeGhShim(ghShimDir(), process.execPath, path.join(distDir(), 'gh-shim', 'main.js')),
+      writeGhShim(
+        ghShimDir(),
+        process.execPath,
+        path.join(distDir(), 'gh-shim', 'main.js'),
+        ghWriteKeysDir(),
+      ),
     )
   } catch (err) {
     process.stderr.write(`agent-chat run-agent: gh shim not installed: ${(err as Error).message}\n`)
@@ -64,6 +74,13 @@ function withGitShim(env: Record<string, string>): Record<string, string> {
   return dir === undefined ? env : withShimOnPath(env, dir)
 }
 
+/** TP-4249: the shim's mirror as git's exec-path, so a shell git starts finds the shim; absent when none was built. */
+function gitExecPathFor(env: Record<string, string>): Record<string, string> {
+  const dir = env[GIT_SHIM_DIR_ENV]
+  if (dir === undefined || !fs.existsSync(gitMirrorDirFor(dir))) return {}
+  return { GIT_EXEC_PATH: gitMirrorDirFor(dir) }
+}
+
 /** `agentEnv()` with a PATH that keeps agent-chat, gh and sbin however the broker was started (CC-456). */
 export function agentBaseEnv(
   parent: NodeJS.ProcessEnv = process.env,
@@ -73,10 +90,27 @@ export function agentBaseEnv(
   return { ...agentEnv(parent, options), PATH: resolvePath(parent) }
 }
 
+const GIT_CONFIG_PAIR = /^GIT_CONFIG_(COUNT|KEY_\d+|VALUE_\d+)$/
+
+/**
+ * The git pin for the env the launcher will build from base and plan, as entries to put in the plan:
+ * a narrowed caller list and every config pair, so the plan's layer never leaves the
+ * `protocol.ext.allow=never` pair past a smaller count (CC-1607).
+ */
+function gitPinFor(planEnv: Record<string, string>, base: Record<string, string>): Record<string, string> {
+  const pinned = pinnedGitEnv({ ...base, ...planEnv })
+  const pin: Record<string, string> = {}
+  for (const [name, value] of Object.entries(pinned)) {
+    if (name === 'GIT_ALLOW_PROTOCOL' || GIT_CONFIG_PAIR.test(name)) pin[name] = value
+  }
+  return pin
+}
+
 /**
  * The plan with the shim dirs on its PATH. The launcher layers `plan.env` over the base env,
  * so a PATH the plan sets wins over the base's: the shims go onto whichever PATH will win.
- * GIT_ALLOW_PROTOCOL is pinned the same way, so a profile's env cannot re-enable `ext` (CC-1095).
+ * The git protocol pin is applied the same way, so a profile's env cannot re-enable `ext` (CC-1095),
+ * and so is GIT_EXEC_PATH, so a profile cannot move git's helpers off the shim's mirror (TP-4249).
  */
 export function withShims(plan: LaunchPlan, base: Record<string, string> = agentBaseEnv()): LaunchPlan {
   const env = {
@@ -84,8 +118,16 @@ export function withShims(plan: LaunchPlan, base: Record<string, string> = agent
     ...plan.env,
   }
   const { PATH } = withGitShim(withGhShim(env))
-  const GIT_ALLOW_PROTOCOL = pinGitProtocols(plan.env.GIT_ALLOW_PROTOCOL ?? base.GIT_ALLOW_PROTOCOL)
-  return { ...plan, env: { ...plan.env, ...(PATH === undefined ? {} : { PATH }), GIT_ALLOW_PROTOCOL } }
+  const { GIT_ALLOW_PROTOCOL: _stale, ...planEnv } = plan.env
+  return {
+    ...plan,
+    env: {
+      ...planEnv,
+      ...(PATH === undefined ? {} : { PATH }),
+      ...gitPinFor(plan.env, base),
+      ...gitExecPathFor(plan.env),
+    },
+  }
 }
 
 /** Where the launch's private TMPDIR goes, beyond its name and pid. Injected by tests. */
@@ -123,8 +165,20 @@ export function planConfigDir(plan: LaunchPlan, base: NodeJS.ProcessEnv = proces
   return base.CLAUDE_CONFIG_DIR
 }
 
-/** `agent-chat run-agent <id>`: the verb every stored relaunch script calls. */
-export function runAgentVerb(agentId: string): void {
+/**
+ * `agent-chat run-agent <id>`: the verb every stored relaunch script calls. `ask` is the ledger
+ * gate (TP-4256 A3), absent while `INTEGRITY_MODE` is `off`; it runs before the plan is even read.
+ * In `shadow` it asks, so the broker writes what it would deny, and launches whatever the answer.
+ */
+export async function runAgentVerb(
+  agentId: string,
+  ask: AskRelaunch | undefined = INTEGRITY_MODE === 'off' ? undefined : askBroker,
+): Promise<void> {
+  const refused = ask === undefined ? undefined : await relaunchRefusal(agentId, ask)
+  if (refused !== undefined && INTEGRITY_MODE !== 'shadow') {
+    process.stderr.write(`${refused}\n`)
+    process.exit(RELAUNCH_REFUSED_EXIT)
+  }
   const stored = readLaunchPlan(agentId)
   const dir = planConfigDir(stored)
   const continued = continueStarted(stored, id => findTranscript(stored.cwd, id, dir).exists)
@@ -135,20 +189,38 @@ export function runAgentVerb(agentId: string): void {
   const options = launchOptions(agentId, name, { root })
   const plan = withScratchAddDir(shimmed, reviewerScratchDir({ ...options.baseEnv, ...shimmed.env }))
   watchLauncherSignals(agentDir(agentId), plan.title || agentId)
+  mintGhWriteKey(agentId)
   process.on('exit', launchExitHook(agentId, name, root))
   runAgent(plan, options)
+}
+
+/**
+ * CC-1644: minted here, after the held-launch check and from fresh dist, never in the broker's
+ * writeLaunchFiles, so a new key format needs no broker restart. A failure costs gh-write its ticket.
+ */
+function mintGhWriteKey(agentId: string): void {
+  try {
+    writeGhWriteKey(agentId)
+  } catch (err) {
+    process.stderr.write(`agent-chat run-agent: gh-write key not written: ${(err as Error).message}\n`)
+  }
 }
 
 export interface LaunchExitSteps {
   reap: typeof reapOwnLaunch
   removeTmp: typeof removeOwnTmpDir
+  removeKey: typeof removeGhWriteKey
 }
 
-const realExitSteps: LaunchExitSteps = { reap: reapOwnLaunch, removeTmp: removeOwnTmpDir }
+const realExitSteps: LaunchExitSteps = {
+  reap: reapOwnLaunch,
+  removeTmp: removeOwnTmpDir,
+  removeKey: removeGhWriteKey,
+}
 
 /**
- * Reaps the launch's orphans, then removes its TMPDIR from the same root it was made under, and
- * its Claude Code harness dir (CC-1266).
+ * Reaps the launch's orphans and removes its gh-write key, then removes its TMPDIR from the same
+ * root it was made under, and its Claude Code harness dir (CC-1266).
  */
 export function launchExitHook(
   agentId: string,
@@ -159,6 +231,7 @@ export function launchExitHook(
 ): () => void {
   return () => {
     steps.reap(agentId, process.pid, realExitDeps(logEvent, resolveOrphanReapKill()))
+    steps.removeKey(agentId)
     if (name === undefined) return
     const deps = realExitTmpDeps(logEvent)
     steps.removeTmp(name, agentId, process.pid, deps, root)

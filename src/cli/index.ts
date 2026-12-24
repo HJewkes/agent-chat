@@ -2,7 +2,7 @@
 // below, which reach the event log transitively. See warnings.ts.
 import './warnings.js'
 
-import { Command } from 'commander'
+import { Command, Option } from 'commander'
 import { brokerCwd } from '../agents/stable-cwd.js'
 import { MAX_HOLD_SECONDS } from '../broker/hold.js'
 import { VERSION } from '../broker/version.js'
@@ -14,6 +14,8 @@ import { agentBudgetVerb } from './verbs/agent-budget.js'
 import { agentRetire } from './verbs/agent-retire.js'
 import { agentPark } from './verbs/agent-park.js'
 import { agentResume } from './verbs/agent-resume.js'
+import { agentMoveAccount } from './verbs/agent-move-account.js'
+import { accountsGuardVerb } from './verbs/accounts-guard.js'
 import { agentSurfaceVerb } from './verbs/agent-surface.js'
 import { agentWorktreesVerb } from './verbs/agent-worktrees.js'
 import { answersVerb } from './verbs/answers.js'
@@ -58,6 +60,7 @@ import { addLifecycleCommands } from './lifecycle.js'
 import * as service from './service.js'
 import { unknownCommand } from './unknown-command.js'
 import { watch, type WatchOptions } from './watch.js'
+import { heartbeatGateVerb } from './verbs/heartbeat-gate.js'
 
 const HUMAN = 'Human commands:'
 const AGENTS = 'Agent commands:'
@@ -183,6 +186,12 @@ function addAgentCommands(program: Command): void {
     .option('--once', 'print what is waiting and exit, instead of following')
     .action((name: string, options: WatchOptions) => watch(name, options))
 
+  const heartbeat = program
+    .command('heartbeat')
+    .description('model-free wakes for a Monitor')
+    .helpGroup(AGENTS)
+  addVerb(heartbeat, heartbeatGateVerb)
+
   const agent = program.command('agent').description('durable agents').helpGroup(AGENTS)
 
   agent
@@ -200,6 +209,7 @@ function addAgentCommands(program: Command): void {
     .option('--name <name>', 'only the agent with exactly this name')
     .option('--format <format>', 'line: one line per agent (name state profile id cwd)')
     .option('--include-retired', 'also list retired agents, which carry retired: true in --json')
+    .option('--all', 'also list headless sessions a cache directory left behind')
     .action(agents.agentLs)
   agent
     // The brief is OPTIONAL in argv only because `--brief-stdin` is the other
@@ -210,8 +220,20 @@ function addAgentCommands(program: Command): void {
     .option('--briefing <slug|auto>', "prepend an active-work initiative's orientation to the brief")
     .option('--brief-stdin', 'read the brief from stdin, keeping it out of world-readable argv')
     .option('--config-dir <path>', 'the Claude config dir, and therefore the account, to run it on')
+    .addOption(
+      new Option(
+        '--account <name|least-used>',
+        "the account to run it on by name, or least-used: the broker host's logged-in account with the most fresh headroom",
+      ).conflicts('configDir'),
+    )
     .option('--task <id>', 'the task id the agent works on, recorded on its agent record')
     .option('--role <role>', 'implementer, reviewer, fix-round-<n>, shepherd-review, planner or other')
+    .option('--slice <id>', 'the plan slice of --task the agent runs, recorded on its spawn row')
+    .option('--route-override <reason>', 'why it keeps the named profile unrouted, recorded on its spawn row')
+    .option(
+      '--worktree <abs-path>',
+      'adopt this existing worktree: no new branch, no budget slot, and retire leaves it in place',
+    )
     .option(
       '--surface <surface>',
       `where it runs, overriding the profile's surface: ${SURFACE_NAMES.join(', ')}`,
@@ -237,9 +259,13 @@ function addAgentCommands(program: Command): void {
   addVerb(agent, agentRetire)
   addVerb(agent, agentPark)
   addVerb(agent, agentResume)
+  addVerb(agent, agentMoveAccount)
   addVerb(agent, agentWorktreesVerb)
   addVerb(agent, agentSurfaceVerb)
   addVerb(agent, agentBudgetVerb)
+
+  const accounts = program.command('accounts').description('account placement for seats').helpGroup(AGENTS)
+  addVerb(accounts, accountsGuardVerb)
 
   const teleport = program.command('teleport').description('teleport control').helpGroup(AGENTS)
   addVerb(teleport, teleportAbortVerb)
@@ -352,7 +378,7 @@ function addHiddenCommands(program: Command): void {
 
   program.command('run-agent <id>', { hidden: true }).action(async (id: string) => {
     const { runAgentVerb } = await import('../agents/launch-agent.js')
-    runAgentVerb(id)
+    await runAgentVerb(id)
   })
 
   // Spawned detached by a teleporting session's MCP process on another host than the broker (CC-913).
@@ -402,14 +428,25 @@ function addHiddenCommands(program: Command): void {
     })
 
   // Run by Claude Code as every spawned agent's PreToolUse hook (CC-270), never by a person.
-  program
+  const leakGuard = program
     .command('leak-guard', { hidden: true })
     .description('hooks Claude Code runs for the leak guard')
+  leakGuard
     .command('pretool')
     .description('deny a tool call that would bypass the leak scan or post a finding')
-    .action(async () => {
+    .option('--integrity <nonce>', 'also deny once a file a later shell sources changed (TP-4256)')
+    .action(async (opts: { integrity?: string }) => {
       const { leakPretool } = await import('./verbs/leak-pretool.js')
-      await leakPretool()
+      await leakPretool(undefined, opts.integrity)
+    })
+  // TP-4256: the PostToolUse twin of `pretool --integrity`, so a change a call made reaches the model.
+  leakGuard
+    .command('posttool')
+    .description('block with a reason once a file a later shell sources changed')
+    .requiredOption('--integrity <nonce>', 'the launch nonce the broker minted')
+    .action(async (opts: { integrity: string }) => {
+      const { leakPosttool } = await import('./verbs/leak-pretool.js')
+      await leakPosttool(opts.integrity)
     })
 
   // Run by Claude Code as a spawned agent's tool and turn hooks (CC-1056), never by a person.

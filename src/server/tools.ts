@@ -32,8 +32,9 @@ import { TOOL_COMMANDS } from './commands/index.js'
  * Ceiling on the JSON bytes of the listed tools, which every session pays for; 32.5 kB measured on 2026-10-05.
  * Raised 500 B on 2026-10-12 for chat_ask's routing meta (TP-695 a), which main left no room for.
  * Raised 500 B on 2026-10-21 for operator_brief (CC-1551), which main left no room for.
+ * Raised 300 B on 2026-10-28 for agent_spawn's slice and route_override (CC-1666), which main left no room for.
  */
-export const TOOL_CATALOGUE_MAX_BYTES = 37_000
+export const TOOL_CATALOGUE_MAX_BYTES = 37_300
 
 export const TOOL_DEFINITIONS = [
   toolDefinition(chatRegister),
@@ -97,6 +98,11 @@ export class ToolHandler {
     this.nameIsFixed = spawnedName !== undefined
   }
 
+  /** BS-48: a name the server registered after a late connect; a name the model chose meanwhile wins. */
+  adoptIfUnnamed(name: string): void {
+    this.registeredName ??= name
+  }
+
   /** The name this session is registered under, as far as this process knows. */
   name(): string | null {
     return this.registeredName
@@ -123,6 +129,20 @@ export class ToolHandler {
   async handle(name: string, args: Record<string, unknown>) {
     const tool = TOOL_COMMANDS.get(name)
     if (tool === undefined) throw new Error(`unknown tool: ${name}`)
-    return invokeTool(tool, args, this.context())
+    // Optional: tool tests hand in a partial broker, and a missing reader means no refusal was heard.
+    const skew = this.broker.protocolSkew?.()
+    if (skew === undefined) return invokeTool(tool, args, this.context())
+    try {
+      return withSkew(await invokeTool(tool, args, this.context()), skew)
+    } catch (err) {
+      throw new Error(`${(err as Error).message}\n\n${skewNotice(skew)}`, { cause: err })
+    }
   }
+}
+
+/** CC-1728: a broker that refused this build is why the tool failed, whatever the tool says. */
+const skewNotice = (skew: string): string => `agent-chat build too old for this broker: ${skew}`
+
+function withSkew(result: Awaited<ReturnType<typeof invokeTool>>, skew: string) {
+  return { ...result, content: [...result.content, { type: 'text' as const, text: skewNotice(skew) }] }
 }

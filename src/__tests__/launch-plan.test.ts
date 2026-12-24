@@ -19,6 +19,7 @@ import {
   buildHookSettings,
   buildMcpConfig,
   hookSettingsPath,
+  OFF_BROKER,
   planPath,
   readLaunchPlan,
   selfGrantPinOf,
@@ -98,12 +99,15 @@ describe('the argv every surface shares', () => {
         "plugin:agent-chat@agent-chat-local",
         "--allowed-tools",
         "Read,Grep,mcp__plugin_agent-chat_agent-chat__*",
+        "--tools",
+        "Read,Grep,ToolSearch,Monitor",
         "-p",
         "--output-format",
         "stream-json",
         "--verbose",
         "--permission-mode",
         "default",
+        "--exclude-dynamic-system-prompt-sections",
       ]
     `)
   })
@@ -148,7 +152,7 @@ describe('the argv every surface shares', () => {
     expect(plan.env).toMatchObject({
       GIT_CONFIG_COUNT: '1',
       GIT_CONFIG_KEY_0: 'core.hooksPath',
-      GIT_CONFIG_VALUE_0: '/state/git-hooks',
+      GIT_CONFIG_VALUE_0: '/state/git-hooks/no-rewrite',
     })
     expect('GIT_CONFIG_COUNT' in buildLaunchPlan(input()).env).toBe(false)
   })
@@ -164,19 +168,20 @@ describe('the argv every surface shares', () => {
       encoding: 'utf8',
     })
 
-    expect(run.stdout.trim()).toBe('/state/git-hooks')
+    expect(run.stdout.trim()).toBe('/state/git-hooks/no-rewrite')
   })
 
   it('writes the guard hooks when the plan points git at them', () => {
     process.env.AGENT_CHAT_HOME = tmpdir()
     const hooks = path.join(process.env.AGENT_CHAT_HOME, 'git-hooks')
-    writeLaunchFiles(buildLaunchPlan(input()), {})
+    writeLaunchFiles(buildLaunchPlan(input()), {}, undefined, OFF_BROKER)
     expect(fs.existsSync(hooks)).toBe(false)
 
-    writeLaunchFiles(buildLaunchPlan(input({ gitHooksDir: hooks })), {})
+    writeLaunchFiles(buildLaunchPlan(input({ gitHooksDir: hooks })), {}, undefined, OFF_BROKER)
 
-    expect(fs.statSync(path.join(hooks, 'pre-push')).mode & 0o777).toBe(0o755)
-    expect(fs.readFileSync(path.join(hooks, 'pre-push'), 'utf8')).toContain('titan-egress-scan pre-push')
+    const prePush = path.join(hooks, 'no-rewrite', 'pre-push')
+    expect(fs.statSync(prePush).mode & 0o777).toBe(0o755)
+    expect(fs.readFileSync(prePush, 'utf8')).toContain('titan-egress-scan pre-push')
   })
 
   it('passes isolation extra dirs through as --add-dir', () => {
@@ -233,6 +238,7 @@ describe('the one thing surfaces are allowed to differ on', () => {
     // If this fails, someone added a second axis of divergence — which is the
     // wart the single builder exists to prevent.
     // `--strict-mcp-config` rides the same axis: only a headless worker has no pane to answer for an unnamed server.
+    // So does `--exclude-dynamic-system-prompt-sections`, which CC-1598 scopes to headless workers.
     const promptFlags = new Set([
       '-p',
       '--output-format',
@@ -240,6 +246,7 @@ describe('the one thing surfaces are allowed to differ on', () => {
       '--verbose',
       '--permission-mode',
       '--strict-mcp-config',
+      '--exclude-dynamic-system-prompt-sections',
     ])
     const stripped = SURFACE_NAMES.map(surface => {
       const args = buildLaunchPlan(input({ surface })).args
@@ -419,8 +426,11 @@ describe('every builtin profile, on every surface', () => {
       'Bash(agent-chat inbox:*)',
       'Bash(agent-chat ask:*)',
       'Bash(agent-chat teleport:*)',
+      'Bash(agent-chat debug send:*)',
       'Bash(agent-chat agent:*)',
       'Bash(agent-chat port:*)',
+      'Bash(agent-chat seats:*)',
+      'Bash(agent-chat burndown:*)',
       'AskUserQuestion',
     ])
 
@@ -471,6 +481,20 @@ describe('every builtin profile, on every surface', () => {
       expect(
         flag(buildLaunchPlan(input({ profile: builtin })).args, '--disallowed-tools')?.split(','),
       ).toContain('Bash(agent-chat approve:*)')
+    }
+  })
+
+  // CC-1083. Mutation caught: dropping the entry from HUMAN_ONLY_CLI_DENY, which lets any of
+  // these builtins send free text from="human" through `agent-chat debug send`.
+  it('denies debug send on every builtin that can run a shell', () => {
+    const shellCapable = BUILTIN_PROFILES.filter(p => !(p.disallowedTools ?? []).includes('Bash'))
+    expect(shellCapable.map(p => p.name)).toEqual(['reviewer', 'implementer', 'peer', 'planner'])
+
+    for (const builtin of shellCapable) {
+      expect(builtin.disallowedTools ?? []).toContain('Bash(agent-chat debug send:*)')
+      expect(
+        flag(buildLaunchPlan(input({ profile: builtin })).args, '--disallowed-tools')?.split(','),
+      ).toContain('Bash(agent-chat debug send:*)')
     }
   })
 
@@ -668,7 +692,7 @@ describe('the launch files', () => {
     process.env.AGENT_CHAT_HOME = home
     const plan = buildLaunchPlan(input({ hookSettingsPath: hookSettingsPath('ag000001') }))
 
-    writeLaunchFiles(plan, buildMcpConfig(profile(), '/repo/dist/cli.js'))
+    writeLaunchFiles(plan, buildMcpConfig(profile(), '/repo/dist/cli.js'), undefined, OFF_BROKER)
 
     expect(readLaunchPlan('ag000001')).toEqual(plan)
   })
@@ -676,7 +700,12 @@ describe('the launch files', () => {
   it('keeps the brief owner-only, because that is the only place it lives', () => {
     const home = tmpdir()
     process.env.AGENT_CHAT_HOME = home
-    writeLaunchFiles(buildLaunchPlan(input()), buildMcpConfig(profile(), '/repo/dist/cli.js'))
+    writeLaunchFiles(
+      buildLaunchPlan(input()),
+      buildMcpConfig(profile(), '/repo/dist/cli.js'),
+      undefined,
+      OFF_BROKER,
+    )
 
     expect(fs.statSync(planPath('ag000001')).mode & 0o777).toBe(0o600)
     expect(fs.statSync(path.dirname(planPath('ag000001'))).mode & 0o777).toBe(0o700)
@@ -685,7 +714,8 @@ describe('the launch files', () => {
   it('rewrites an existing plan without loosening its mode', () => {
     const home = tmpdir()
     process.env.AGENT_CHAT_HOME = home
-    const files = () => writeLaunchFiles(buildLaunchPlan(input()), buildMcpConfig(profile(), '/e'))
+    const files = () =>
+      writeLaunchFiles(buildLaunchPlan(input()), buildMcpConfig(profile(), '/e'), undefined, OFF_BROKER)
     files()
     fs.chmodSync(planPath('ag000001'), 0o644)
     files()
@@ -697,7 +727,7 @@ describe('the launch files', () => {
   describe('the relaunch script', () => {
     const written = (): string => {
       process.env.AGENT_CHAT_HOME = tmpdir()
-      writeLaunchFiles(buildLaunchPlan(input()), buildMcpConfig(profile(), '/e'))
+      writeLaunchFiles(buildLaunchPlan(input()), buildMcpConfig(profile(), '/e'), undefined, OFF_BROKER)
       return relaunchScriptPath('ag000001')
     }
 
@@ -937,10 +967,20 @@ describe('the PermissionRequest hook (CC-144)', () => {
   it('writes the settings file owner-only beside the plan, with the permission hook only for a print run', () => {
     process.env.AGENT_CHAT_HOME = tmpdir()
     const read = (): string => fs.readFileSync(hookSettingsPath('ag000001'), 'utf8')
-    writeLaunchFiles(buildLaunchPlan(input({ surface: 'iterm-pane', hookSettingsPath: '/x' })), {})
+    writeLaunchFiles(
+      buildLaunchPlan(input({ surface: 'iterm-pane', hookSettingsPath: '/x' })),
+      {},
+      undefined,
+      OFF_BROKER,
+    )
     expect(read()).not.toContain('PermissionRequest')
 
-    writeLaunchFiles(buildLaunchPlan(input({ hookSettingsPath: hookSettingsPath('ag000001') })), {})
+    writeLaunchFiles(
+      buildLaunchPlan(input({ hookSettingsPath: hookSettingsPath('ag000001') })),
+      {},
+      undefined,
+      OFF_BROKER,
+    )
 
     expect(fs.statSync(hookSettingsPath('ag000001')).mode & 0o777).toBe(0o600)
     expect(read()).toContain('"timeout": 1800')
@@ -1069,6 +1109,7 @@ describe('arming the repo skill self-grant (CC-694)', () => {
       buildLaunchPlan(input({ profile: optedIn, cwd, hookSettingsPath: hookSettingsPath('ag000001') })),
       {},
       created,
+      OFF_BROKER,
     )
 
     const settings = fs.readFileSync(hookSettingsPath('ag000001'), 'utf8')
@@ -1085,6 +1126,8 @@ describe('arming the repo skill self-grant (CC-694)', () => {
     writeLaunchFiles(
       buildLaunchPlan(input({ profile: optedIn, cwd, hookSettingsPath: hookSettingsPath('ag000001') })),
       {},
+      undefined,
+      OFF_BROKER,
     )
 
     expect(fs.readFileSync(hookSettingsPath('ag000001'), 'utf8')).not.toContain('--self-grant-skills')
@@ -1111,6 +1154,8 @@ describe('the leak guard PreToolUse hook (CC-270)', () => {
       writeLaunchFiles(
         buildLaunchPlan(input({ surface, hookSettingsPath: hookSettingsPath('ag000001') })),
         {},
+        undefined,
+        OFF_BROKER,
       )
       const { args } = readLaunchPlan('ag000001')
 
@@ -1166,6 +1211,84 @@ describe('a lean profile', () => {
       )
     },
   )
+})
+
+describe('the shared prompt-cache prefix a headless worker launches with (CC-1598)', () => {
+  const FLAG = '--exclude-dynamic-system-prompt-sections'
+  const argsFor = (over: Partial<AgentProfile>): string[] =>
+    buildLaunchPlan(input({ profile: profile(over) })).args
+
+  // Mutation caught: dropping the role check, which moved a headless coordinator's sections out too.
+  it('moves the dynamic sections out only for a headless worker', () => {
+    expect(argsFor({ surface: 'headless' })).toContain(FLAG)
+    expect(argsFor({ surface: 'iterm-pane' })).not.toContain(FLAG)
+    expect(argsFor({ surface: 'headless', role: 'coordinator' })).not.toContain(FLAG)
+  })
+
+  it('keeps the system prompt byte-stable across two spawns of one profile', () => {
+    const prompt = (agentId: string, name: string, cwd: string): string | undefined =>
+      flag(
+        buildLaunchPlan(input({ agentId, name, cwd, brief: `task for ${name}` })).args,
+        '--append-system-prompt',
+      )
+
+    expect(prompt('ag000001', 'scout', '/repo/a')).toBe(prompt('ag000002', 'ranger', '/repo/b'))
+  })
+})
+
+describe('the built-in toolset a worker launches with (CC-1593)', () => {
+  const shipped = (name: string): AgentProfile => {
+    const parsed = loadProfile(name, path.join(__dirname, '../../profiles'))
+    if ('error' in parsed) throw new Error(parsed.error)
+    return parsed
+  }
+  const toolsFor = (over: Partial<AgentProfile>): string | undefined =>
+    flag(buildLaunchPlan(input({ profile: profile(over) })).args, '--tools')
+
+  // Mutation caught: dropping ToolSearch, which leaves every mcp__ tool, agent-chat's included, unreachable.
+  it('pins the burndown profiles to their granted built-ins plus ToolSearch', () => {
+    const tools = Object.fromEntries(
+      ['bd-implementer', 'bd-reviewer', 'bd-planner'].map(name => [
+        name,
+        flag(buildLaunchPlan(input({ profile: shipped(name) })).args, '--tools'),
+      ]),
+    )
+
+    expect(tools).toMatchInlineSnapshot(`
+      {
+        "bd-implementer": "Read,Write,Edit,Bash,Grep,Glob,Monitor,ToolSearch",
+        "bd-planner": "Read,Grep,Glob,Write,Bash,ToolSearch,Monitor",
+        "bd-reviewer": "Read,Bash,Grep,Glob,ToolSearch",
+      }
+    `)
+  })
+
+  it('names the tool a scoped Bash grant is for, once', () => {
+    expect(toolsFor({ allowedTools: ['Read', 'Bash(git log:*)', 'Bash(gh pr view:*)'] })).toBe(
+      'Read,Bash,ToolSearch,Monitor',
+    )
+  })
+
+  it('keeps out a built-in the profile denies outright, but not one it only scopes', () => {
+    const tools = toolsFor({
+      allowedTools: ['Bash', 'Read'],
+      disallowedTools: ['Monitor', 'Bash(git stash:*)'],
+    })
+
+    expect(tools).toBe('Bash,Read,ToolSearch')
+  })
+
+  it('leaves a coordinator and an inherited posture on the full toolset', () => {
+    expect(toolsFor({ role: 'coordinator' })).toBeUndefined()
+    expect(toolsFor({ allowedTools: [] })).toBeUndefined()
+  })
+
+  it('puts the variadic --tools before the brief separator on an interactive surface', () => {
+    const args = buildLaunchPlan(input({ profile: profile({ surface: 'iterm-pane' }) })).args
+
+    expect(args.indexOf('--tools')).toBeLessThan(args.indexOf('--'))
+    expect(args.at(-1)).toBe(input().brief)
+  })
 })
 
 describe('the account a plan hands the launched process (CC-200)', () => {
@@ -1268,7 +1391,7 @@ describe('per-profile env (CC-259)', () => {
     const plan = buildLaunchPlan(input({ profile: hostile, gitHooksDir: '/state/git-hooks' }))
 
     expect(plan.env.GIT_CONFIG_COUNT).toBe('1')
-    expect(plan.env.GIT_CONFIG_VALUE_0).toBe('/state/git-hooks')
+    expect(plan.env.GIT_CONFIG_VALUE_0).toBe('/state/git-hooks/no-rewrite')
     for (const key of ['GIT_CONFIG_KEY_1', 'GIT_CONFIG_VALUE_1', 'GIT_CONFIG_PARAMETERS'])
       expect(key in plan.env).toBe(false)
   })
@@ -1333,6 +1456,51 @@ describe('per-profile env (CC-259)', () => {
 
     expect(spawned.env.CLAUDE_CODE_PROMPT_CACHE_TTL).toBe('5m')
     expect(resumed.env.CLAUDE_CODE_PROMPT_CACHE_TTL).toBe('5m')
+  })
+
+  // Mutation caught: guardEnv ignoring pushPolicy, or pointing only one of hooksPath and the shim dir at the no-rewrite dir.
+  it('points a no-rewrite profile at the no-rewrite hooks dir and its shim, over a raw env value (CC-1633)', () => {
+    const parsed = parseProfile('p', {
+      ...base,
+      pushPolicy: 'no-rewrite',
+      env: { GIT_CONFIG_VALUE_0: '/state/git-hooks' },
+    })
+
+    const plan = buildLaunchPlan(input({ profile: parsed as AgentProfile, gitHooksDir: '/state/git-hooks' }))
+
+    expect(parsed).toMatchObject({ pushPolicy: 'no-rewrite' })
+    expect(plan.env).toMatchObject({
+      GIT_CONFIG_KEY_0: 'core.hooksPath',
+      GIT_CONFIG_VALUE_0: '/state/git-hooks/no-rewrite',
+      AGENT_CHAT_GIT_SHIM_DIR: '/state/git-hooks/git-bin',
+    })
+    expect(plan.env).not.toHaveProperty('AGENT_CHAT_PUSH_POLICY')
+  })
+
+  // Mutation caught: guardEnv defaulting an absent field to the shared dir, or ignoring the opt-out.
+  it('gives a profile without a push policy the no-rewrite dir, and only a scan-only one the shared dir (CC-1650)', () => {
+    const omitted = parseProfile('p', base) as AgentProfile
+    const optOut = parseProfile('p', { ...base, pushPolicy: 'scan-only' }) as AgentProfile
+
+    const defaulted = buildLaunchPlan(input({ profile: omitted, gitHooksDir: '/state/git-hooks' }))
+    const shared = buildLaunchPlan(input({ profile: optOut, gitHooksDir: '/state/git-hooks' }))
+
+    expect(omitted).not.toHaveProperty('pushPolicy')
+    expect(defaulted.env).toMatchObject({
+      GIT_CONFIG_VALUE_0: '/state/git-hooks/no-rewrite',
+      AGENT_CHAT_GIT_SHIM_DIR: '/state/git-hooks/git-bin',
+    })
+    expect(shared.env).toMatchObject({
+      GIT_CONFIG_VALUE_0: '/state/git-hooks',
+      AGENT_CHAT_GIT_SHIM_DIR: '/state/git-bin',
+    })
+  })
+
+  it('makes a profile with an unknown push policy unreadable, naming the choices', () => {
+    for (const pushPolicy of ['off', 'No-Rewrite', '', true, null]) {
+      const result = parseProfile('p', { ...base, pushPolicy })
+      expect((result as { error: string }).error).toMatch(/"pushPolicy" must be one of no-rewrite/)
+    }
   })
 
   it('rejects a non-string env value, naming the profile', () => {
