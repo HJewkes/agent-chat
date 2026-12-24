@@ -10,6 +10,14 @@ import type {
 import type { StoredHandoff } from './handoffs.js'
 
 /**
+ * CC-1550: which event rows count as the owner's word to a seat. A human message with a
+ * `meta.source` was sent by the watchdog, Shepherd or the console, not the owner. Every
+ * reader of this rule binds the single `?` to `HUMAN`.
+ */
+export const OWNER_CONTACT_SQL = `(kind IN ('answer', 'decided')
+  OR (kind = 'message' AND actor = ? AND json_extract(meta, '$.source') IS NULL))`
+
+/**
  * The storage seam. Everything downstream of the broker depends on this
  * interface, never on the sqlite-backed `EventLog` that implements it today —
  * so re-hosting the log behind a service is a matter of adding a second
@@ -99,6 +107,9 @@ export interface EventStore {
   inboxRowId(name: string, msgId: string): number | undefined
   inboxSince(name: string, afterId: number, limit: number): CursoredMessage[]
 
+  /** CC-1486: which of `msgIds` an `inbox_shown` receipt for `name` already names. */
+  shownMsgIds(name: string, msgIds: string[], sinceTs: number): Set<string>
+
   /** One message row by msg_id, with `from` and `provenance` as stored (CC-1557). */
   messageById(msgId: string): StoredMessage | undefined
 
@@ -117,11 +128,18 @@ export interface EventStore {
   /** Whether `from` sent any of `to` a message opening with `Status:` or `Verdict:` at or after `since` (CC-266). */
   hasStatusReport(from: string, to: readonly string[], since: number): boolean
 
+  /** CC-747: `hasStatusReport`, or a Status or Verdict marker anywhere in a message; for the exit notice only. */
+  hasReportMarker(from: string, to: readonly string[], since: number): boolean
+
   /** The newest of those reports, for the completion hook's facts (CC-763). */
   lastStatusReport(from: string, to: readonly string[], since: number): QueueItem | undefined
 
   /** When the newest `kind` row about agent `ref` was written, if any (CC-266). */
   lastAgentEventAt(ref: string, kind: EventKind): number | undefined
+  /** TP-4341: when a broker first ran with the integrity ledger wired; undefined before that. */
+  integrityWiredSince(): number | undefined
+  /** TP-4341: the newest quarantine recorded for `agentId` since the human last resumed it. */
+  quarantineOnRecord(agentId: string): { file: string; field: string } | undefined
 
   /** Whether the human, or the decider for it, answered or wrote to `name` at or after `since` (CC-1552). */
   humanContactSince(name: string, since: number): boolean
@@ -190,6 +208,9 @@ export interface EventStore {
 
   /** The rows `agentEvents` would group under `agentId`, oldest first. */
   agentEventsFor(agentId: string): AgentEventRow[]
+
+  /** CC-601: the ids of spawn rows recording `sessionId`, oldest first, read from an index. */
+  agentIdsForSession(sessionId: string): string[]
 
   history(limit: number): QueueItem[]
 

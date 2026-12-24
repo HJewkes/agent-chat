@@ -437,7 +437,7 @@
     },
     {
       "name": "chat_inbox",
-      "description": "Re-read recent messages sent to this session. Useful if several arrived at once or one was missed. Pass after: <msg_id> to get only what arrived after that message, oldest first, instead of the newest N.",
+      "description": "Re-read recent messages sent to this session. Useful if several arrived at once or one was missed. Pass after: <msg_id> to get only what arrived after that message, oldest first, instead of the newest N. Marked \"shown\" = your hook already printed it.",
       "inputSchema": {
         "type": "object",
         "properties": {
@@ -638,6 +638,14 @@
             "const": "fix-round",
             "description": "Set to \"fix-round\" when this spawn is a fix round on a task burndown has claimed or that is brief-ready; it passes the seat spawn gate, which otherwise warns or refuses."
           },
+          "slice": {
+            "type": "string",
+            "description": "The plan slice of task it runs, e.g. \"b\"; recorded on its spawn row."
+          },
+          "route_override": {
+            "type": "string",
+            "description": "Why it must keep the named profile unrouted; recorded on its spawn row."
+          },
           "host": {
             "type": "string",
             "description": "Machine alias or hostname to launch on; default: yours."
@@ -757,13 +765,17 @@
     },
     {
       "name": "agent_profiles",
-      "description": "Call this automatically as step one of any spawn decision — even ones you're fairly sure about. It's free, and guessing a profile name risks silently granting the wrong tool set. List the profiles agent_spawn can use, with the role, model, tool set, surface and isolation each grants. Only a coordinator may spawn agents or run with Remote Control; a worker reports needs to its spawner. Pass name to read one profile; an unknown name errors with close matches.",
+      "description": "Call this automatically as step one of any spawn decision — even ones you're fairly sure about. It's free, and guessing a profile name risks silently granting the wrong tool set. List the profiles agent_spawn can use, with the role, model, surface and isolation each grants. Only a coordinator may spawn agents or run with Remote Control; a worker reports needs to its spawner. Pass name to read one profile with its tools and denies; an unknown name errors with close matches.",
       "inputSchema": {
         "type": "object",
         "properties": {
           "name": {
             "description": "Return only this profile.",
             "type": "string"
+          },
+          "verbose": {
+            "description": "Every profile with its tools and denies.",
+            "type": "boolean"
           }
         }
       }
@@ -793,6 +805,10 @@
           "prefix": {
             "type": "string",
             "description": "Only names starting with this."
+          },
+          "verbose": {
+            "type": "boolean",
+            "description": "Add spawner, account, cwd and transcript."
           }
         }
       }

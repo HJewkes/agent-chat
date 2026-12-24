@@ -1498,6 +1498,24 @@ matches the whole name recorded as `spawnedBy` when the agent was spawned, so `b
 does not match an agent spawned by `boss2`. A rename since then does not move an
 agent to the new name; a successor that reuses the name does match.
 
+`agent spawn --account <name|least-used>` (TP-4214) picks the account for any role, and
+cannot be combined with `--config-dir`. The broker reads every account's usage the way
+`agent budget --accounts` does, one row per login, and pins the pick as the explicit config
+dir, so no seat pool route or CC-1546 rotation moves it. `least-used` takes the logged-in
+account with the lowest fresh max(five_hour, seven_day). It skips a stale or missing reading,
+an account at or over `accountRotation.ceilingPct` in either window, one on
+`accountRotation.exclude`, and one the seat budget or reviewer gate would refuse. A tie goes
+to the spawner's own account, then to `accountDirs` order. A name skips the ranking but still
+refuses a failed login, an account over the ceiling and an account a gate refuses. A stale or
+missing reading on a named account only warns, and the warning gives the reading's age. When
+nothing qualifies the spawn is refused with `code: account_exhausted` and `retryable: true`,
+before any slot or worktree is taken. The spawn result's `account` names the choice and every
+reading, and the CLI prints it as `account: ...` on success and on refusal. A reading counts
+as stale here after 360 s without a poll, where `agent_list`'s header allows 15 min, so
+`agent_list` may show a figure the pick calls stale. The readings are the broker host's, so
+on another host `least-used` is refused, and a name resolves under that host's home as a
+`--config-dir` would.
+
 `agent ls --json` rows carry `spawnedAt` (ISO time of the spawn record) and `inferred`
 (CC-333). `inferred` is true when the agent's `agent_exited` row was written by the settle
 timer or a presence check, not by a recorded process exit. It is false for a recorded exit
@@ -1563,7 +1581,9 @@ after a squash merge, park instead accepts a merged PR whose head holds HEAD. It
 on HEAD's own branch and on each origin branch whose tracking ref holds HEAD (CC-1581). Ignored files block the removal unless they are `node_modules`, `dist`,
 `coverage`, `.turbo`, `.api-extractor-temp` (CC-1258), an `.eslintcache` file, a `*.tsbuildinfo`
 file at any depth (a directory so named is searched, not trusted), or a top-level `.claude`
-(CC-334).
+(CC-334). A repo can add its own generated files in a committed `.agent-chat/generated`: one exact
+tree-relative file path per line, `#` for comments, no globs or directories (CC-1582). Only the
+copy at HEAD counts, so an ignored or uncommitted declaration waives nothing.
 
 Park also refuses while the agent's Shepherd run is in a fix round (CC-754). Shepherd's own
 parks pass `--no-fix-round-check` (`noFixRoundCheck: true` on the `park` frame), so the
@@ -1738,17 +1758,47 @@ Therefore:
   per seat, so neither sees the machine. `agent_spawn` also refuses a headless
   spawn while `machineHeadlessAgents` (default 10) headless agents are live
   (spawning, live or detached, from every seat). It refuses any spawn while free
-  memory is below `machineMemoryFreePercent` (default 15) percent. Both keys
-  live in `~/.agent-chat/config.json` and are read per spawn. The refusal names
-  the reading, the limit and the config key. Free memory is
-  `sysctl -n kern.memorystatus_level`, read on macOS only. Swap is not a gate:
+  memory is below `machineMemoryFreePercent` (default 15) percent. CC-1670: it
+  also refuses any spawn, with the retryable code `machine_cpu_pressure`, while
+  CPU PSI "some avg60" from `/proc/pressure/cpu` is at or above
+  `machineCpuPressurePercent` (default 40; `null` turns it off). The load
+  average is not a spawn gate: it counts runnable tasks, so a many-core host
+  reads a high load while no task waits for a CPU. macOS has no PSI, so the
+  check is skipped there. CC-1265: it refuses any spawn, with the retryable code
+  `machine_resource_headroom`, at `machineTmpInodesPercent` (default 70) of
+  `/tmp` inodes used, `machineTmpBytesPercent` (default 85) of `/tmp` bytes, or
+  `machineDiskBytesPercent` (default 90) of the disk root's bytes (`/`, and
+  `/System/Volumes/Data` on macOS), read by `statfs` in `host-headroom.ts`. A
+  full `/tmp` breaks every agent while memory reads clear. Each takes `null` to
+  turn it off. These keys live in `~/.agent-chat/config.json` and are
+  read per spawn. The refusal names the reading, the limit and the config key.
+  Free memory is `sysctl -n kern.memorystatus_level` on macOS and MemAvailable
+  from `/proc/meminfo` on Linux. Swap is not a gate:
   macOS keeps swap allocated long after memory pressure ends, so swap used reads
   high on a machine with plenty free. A reader that fails, or another platform,
   never refuses, and the failure is logged as `machine_guard_reader_failed`. A
   broken reader would otherwise stop every seat. `seats status --json` reports
-  the readings in its `machine` block: `headlessAgents`, `memoryFree`, `swap`
-  (used percent, no limit) and the full-suite slots in use (`fullSuiteSlots`,
-  README "Tests"). `agent_resume` is not guarded yet.
+  the readings in its `machine` block: `headlessAgents`, `memoryFree`,
+  `cpuPressure` (`skipped` on macOS), `swap` (used percent, no limit), the
+  full-suite slots in use (`fullSuiteSlots`, README "Tests"), `headroom` (each
+  resource's used percent against its limit) and `holding` (the reason a
+  headless spawn would be refused now, or null). `agent_resume` is not guarded
+  yet.
+- **Seat machine stop (CC-431, CC-492, CC-1670, CC-1265):** every seat stops
+  dispatch while free memory is below `machineStopMemoryFreePercent` (default
+  20), swap used is above `machineStopSwapUsedPercent` (default 60), the memory
+  pressure level is at or above `machineStopPressureLevel` (default 2), CPU PSI
+  "some avg60" is at or above `machineStopCpuPressurePercent` (default 40), or
+  `/tmp` inodes reach `machineStopTmpInodesPercent` (default 80), `/tmp` bytes
+  `machineStopTmpBytesPercent` (default 95) or disk-root bytes
+  `machineStopDiskBytesPercent` (default 95). These sit above the spawn guard's
+  headroom limits, so a filling `/tmp` first refuses spawns and only later stops
+  seats. Load5 above `machineStopLoad5` (default 28) stays as a backstop for
+  hosts without PSI. `null` turns off load5, swap, CPU pressure or any headroom
+  trigger. A reading that fails never stops a seat. `agent-chat machine status`
+  prints each reading. The `stop` line of `seats status` names what holds
+  dispatch: the machine stop reason, else `spawns refused: <reason>` when the
+  spawn guard refuses on memory, `/tmp`, disk or CPU, else the budget stop.
 - **Roles and depth (CC-163):** only a `coordinator` profile may spawn; a
   worker (any profile without `"role": "coordinator"`) is refused. The cap
   counts coordinator links only: `agent_spawned.meta.coordinator_depth`, capped
@@ -1798,11 +1848,47 @@ spawn`, `npx agent-chat agent spawn`, an absolute path, a script file that
   `shadow_errors` count, is the one condition that fails the check.
   `GET /api/lifecycle` and `/health`'s optional `lifecycle` field carry the
   same report to the dashboard and to relay.
-- **Rate:** `SpawnRateBudget` (`agents/spawn-rate.ts`), a spawn budget per
-  requester per window — 5 attempts per 60s by default — mirroring the
-  broadcast budget already in `registry.ts:63-64`. Checked in
-  `Supervisor.preflight`, exempting the human at the CLI for the same reason
-  `checkCwd` does (CC-25, closed 2026-07-30 — this was prose-only until then).
+- **Rate (CC-1671):** `SpawnSlots` (`agents/spawn-admission.ts`) replaced the
+  fixed 5-per-60s budget of CC-25. There is no time window. A requester may have
+  5 local launches in flight, and a slot frees when the agent registers or
+  exits; a launch that does neither is ended at the attach ceiling. The refusal
+  is the retryable `spawn_rate_limit`. The human at the CLI is exempt for the
+  same reason `checkCwd` does. Launches on another host take no slot.
+- **Crash loops (CC-1671):** handled where an agent is relaunched, per identity,
+  never by throttling (`agents/crash-loop.ts`). A launch counts when it ends in
+  a non-zero exit or a signal within `crashLoopSeconds` of starting (default
+  30), or never registers. After `crashLoopLaunches` in a row (default 3) the
+  `agent_exited` row carries the mark with the last exit and the output tail,
+  and the spawner gets one notice. `null` on either key turns this off. From
+  then on an automated relaunch is refused at once with the non-retryable
+  `crash_looping`: the broker's own resumes, the seat watchdog, Shepherd and
+  burndown. Nothing sleeps, so other spawns are unaffected. A resume or spawn
+  by hand runs and clears the mark. Exits the broker caused and inferred exits
+  do not count, so a pane agent, whose exit is always inferred, is not covered.
+- **Predicted cost (CC-1671):** just before the slot is taken, a local spawn
+  must clear the machine guard's limits with the profile's p90 added: free
+  memory less the p90 RSS stays at or above `machineMemoryFreePercent`, and CPU
+  PSI plus the p90 cores as a share of all cores stays under
+  `machineCpuPressurePercent`. The p90 of the launches in flight counts too,
+  until each registers or exits. The refusals are the retryable
+  `machine_predicted_memory` and `machine_predicted_cpu`. A cold-start default
+  gates like a measured estimate; a reading that failed never refuses.
+- **Footprint (CC-1671):** the broker samples each live local agent's process
+  tree every 10s (`agents/agent-footprint.ts`, Linux only): CPU seconds, peak
+  RSS, peak child count and, every sixth sample, peak files under its own
+  `ac-*` TMPDIR. Reads are async and bounded (2,000 pids a tick, 512 an agent,
+  10,000 files a count). Each run's footprint is the `footprint` JSON in its
+  `agent_exited` row's meta. An agent that exits before its first sample has
+  none, CPU after the last sample is not counted, and RSS is an upper bound
+  because shared pages count once per process.
+- **Cost estimate (CC-1671):** `agents/agent-cost.ts` reads those exit rows
+  into the median and p90 of each measure per profile and role, over the last
+  50 exits. Fewer than 3 exits of a role falls back to the profile's exits
+  across roles, then to a rough cold-start default per profile; `source` on
+  each estimate says which answered. Failed starts are left out.
+  `agent-chat machine costs` shows what is running and these estimates.
+  TMPDIR files are reported but not gated: a launch's TMPDIR is on the home
+  disk, and the headroom readings expose a percent, not a count to subtract.
 - Every refusal appends `agent_spawn_refused` and returns a `reason` the model
   can act on — the `send_result.reason` pattern (`broker/index.ts:81-82`), which
   exists because a refusal a model cannot understand is a refusal it will retry.
@@ -2338,6 +2424,38 @@ Mitigations to build:
   lease outliving the thing it leases, and reaping stale entries is precisely
   the complexity this design earns its way out of (README: "no heartbeats, no
   TTLs, no stale-entry reaper").
+
+**The integrity ledger across a restart (TP-4256, TP-4313, TP-4341).** The launch ledger
+is memory only (`docs/leak-guard.md`, "The launch ledger"). A restart forgets
+every agent's baseline. An agent spawned or resumed later admits under its
+recorded parent, so the parent must be admitted first:
+
+- An agent that outlived the restart is admitted again on its first contact: its
+  reconnect, or a spawn, resume or teleport that names it as parent or
+  predecessor. Its launch files must still be as a broker writes them: the
+  leak-guard hooks in `settings.json` (armed with one nonce, or unarmed as a
+  broker without the ledger wrote them, accepted only for launch files last
+  changed before the first wired start), `plan.json` naming that settings file,
+  and the `relaunch` script. Then it is enrolled under its recorded lineage with
+  the nonce its hook still sends, and its startup files are baselined afresh. Any
+  other state latches a quarantine, as does a quarantine the event log recorded
+  for it since the human last resumed it. With no launch files on this host, or a
+  parent that cannot be resolved, it stays unknown and is still denied.
+- A teleport predecessor that ended before the restart is skipped: its
+  successor's chain continues at the predecessor's own recorded parent, and at
+  the human for a hand-started chain.
+- `agent-chat agent resume <child>` walks up the recorded lineage. It resumes
+  each exited parent that has no baseline first, outermost first, without
+  human proof. It refuses the child, naming the parent and admitting nothing,
+  when a parent is live but could not be admitted again, is retired or
+  unknown, or the lineage loops or runs past 8 unadmitted ancestors.
+- **Runbook: resume parents before children.** This is the manual fallback
+  when the walk refuses. Let a live parent exit and resume it, then resume the
+  child.
+- A child spawned under a parent that has no baseline latches `unknown parent`
+  and is refused. Resume the parent first.
+- A session the human started by hand is never admitted, so its children are
+  rooted at the human and need no parent resume.
 
 **Checking a rollback target before a restart.** `scripts/rollback-check.sh <sha> [port] [--home <seed>]`
 answers "if this restart goes wrong, can the broker come back up on the old revision?"

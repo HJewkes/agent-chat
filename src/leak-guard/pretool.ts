@@ -15,13 +15,16 @@ import {
   shellAlias,
   splitAlias,
   unfillableAtSet,
+  type AliasValue,
   type GitCall,
   type Overrides,
   type ReadAlias,
 } from './git-alias.js'
 import { crashCause, type FailOpen } from './failopen.js'
+import { agentsDir, ghWriteKeysDir } from '../paths.js'
 import {
   configPrograms,
+  configWriteScript,
   extEnablerWrite,
   extPrograms,
   listsExt,
@@ -29,7 +32,7 @@ import {
   PROGRAM_ENV,
   PROTOCOL_ENV,
 } from './git-programs.js'
-import { gitScripts, type ScriptSpan } from './git-scripts.js'
+import { expandsShell, gitScripts, type ScriptSpan } from './git-scripts.js'
 import {
   findClauses,
   parallelCall,
@@ -38,9 +41,12 @@ import {
   type ParallelInputs,
 } from './run-wrappers.js'
 import { JOB_WRAPPERS, jobRun, mayExpand } from './job-wrappers.js'
+import { dropPrivilegeOptions, PRIVILEGE_WRAPPERS, SUDO_NAMES } from './privilege-wrappers.js'
 import { SSH_PROGRAMS, sshRunsLocalProgram } from './ssh-options.js'
 import {
   execPathOption,
+  COMMAND_LOOKUP,
+  COMMAND_LOOKUP_BUILTINS,
   SHELL_CODE_ENV,
   templateOption,
   TRUST_ENV,
@@ -64,11 +70,17 @@ import {
   ghHelpRunsExtension,
   ghPlainAlias,
   ghShellAlias,
+  GH_HELPER_VARS,
+  ghWritesCredentialHelper,
+  unsafeHelperEnv,
+  renamedGhWritesHelper,
+  ghDataProgram,
   HIDDEN,
   type GhAlias,
   type GhAliasSet,
   type ReadGhAliases,
 } from './gh-runs.js'
+import { editsEnvFile, realTarget } from './env-files.js'
 import {
   expandsToWords,
   hasOptionAlternation,
@@ -76,8 +88,10 @@ import {
   hasUnreadableConfig,
   hasUnreadableOption,
 } from './git-unresolved.js'
-import { pushFlagMayForm } from './push-words.js'
+import { pushFlagMayForm, pushOptionsEnd } from './push-words.js'
+import { GUARD_KEY, mayDropHook } from './hook-words.js'
 import { mayExpandTo, mayExpandToGit } from './git-word.js'
+import { globMayFormPush } from './glob-push.js'
 import {
   indirectFeed,
   isNothing,
@@ -90,7 +104,7 @@ import {
   type CommandHead,
   type Feed,
 } from './piped-shell.js'
-import { readShellCall } from './shell-invocation.js'
+import { observedShell, readShellCall, UNOBSERVED_SHELL } from './shell-invocation.js'
 import { includedHooksPathReader, includesConfig, type ReadIncludedHooksPath } from './git-include.js'
 import { hooksDirOf, MISSING_TERMS_REFUSES } from './hooks-dir.js'
 import {
@@ -171,6 +185,8 @@ interface Scope {
   fed: Feed
   /** Fed texts the whole call may still check; nested shells draw on the same budget (CC-1393). */
   fedChecks: { left: number }
+  /** A privilege wrapper runs this command, so its env reset drops the hooks path and the PATH shims (CC-1218). */
+  privileged: boolean
 }
 
 const UNSURE = Symbol('unsure')
@@ -190,6 +206,7 @@ const MAX_FED_CHECKS = 64
 
 export const REASONS = {
   noVerify: `leak-guard: git push --no-verify skips the pre-push leak scan. Push without it. ${DOCS}`,
+  globPush: `leak-guard: an unquoted glob or brace word here may expand to push or --no-verify, which the guard reads as written, so this may be a push that skips the pre-push leak scan. Write the word out, or quote it. ${DOCS}`,
   gitConfig: `leak-guard: git -c or --config-env on core.hooksPath or an alias would bypass the pre-push leak scan. ${DOCS}`,
   configWrite: `leak-guard: writing core.hooksPath, or an alias that skips hooks, is not allowed for agents. ${DOCS}`,
   assignmentSubscript: `leak-guard: a word that opens an assignment subscript, NAME[...], but is not a complete NAME[idx]=value, so the guard cannot tell where the command starts. Keep the subscript free of blanks, or run the command without a prefix assignment. ${DOCS}`,
@@ -203,33 +220,40 @@ export const REASONS = {
   hiddenCommand: `leak-guard: the command word is an expansion, so the guard cannot tell what this runs. Write git or gh out literally. ${DOCS}`,
   hiddenBody: `leak-guard: the command word is an expansion, so the guard cannot tell which directory or variables gh reads this PR or issue text with, and did not check it. Write the command out literally: agent-chat gh-write -- <gh args> --body-file <path>. ${HEREDOC_POST} ${DOCS}`,
   hiddenStarts: `leak-guard: this command line has more than ${MAX_HIDDEN_STARTS} command starts after expanded command words, more than the guard checks, and it may run git or gh. Split it into shorter Bash calls. ${DOCS}`,
-  hiddenScript: `leak-guard: eval of text the guard cannot read, on a command line that names git or gh. Run the command directly. ${DOCS}`,
+  hiddenScript: `leak-guard: a script (eval, trap, mapfile -C, parallel) the guard cannot read, on a command line that may reach git or gh. Run the command directly. ${DOCS}`,
   pipedScript: `leak-guard: a shell reads its script from a pipe, expanded heredoc or redirect the guard cannot read, on a command line that may reach git or gh. Run the commands directly, or feed a quoted heredoc (<<'EOF'). ${DOCS}`,
   missingTerms: `leak-guard: no private term list, so PR and issue text cannot be checked. Create ~/.config/titan-egress/private-terms, one term per line, chmod 600. ${DOCS}`,
   xargsOption: `leak-guard: xargs with an option this guard does not know, so it cannot tell which word is the command. Spell the option in full, or run the command without xargs. ${DOCS}`,
   parallelOption: `leak-guard: GNU parallel with an option this guard does not read, on a command line that names git or gh, so it cannot tell what command parallel runs or what it puts in it. Run the command without parallel, or drop the option. ${DOCS}`,
   parallelQuoted: `leak-guard: GNU parallel puts its input inside quotes or after a backslash here, where the guard would read it as plain text, on a command line that names git or gh. Leave replacement strings such as {} unquoted, or run the command without parallel. ${DOCS}`,
   jobShell: `leak-guard: flock, script, unshare or sudo -s runs the program $SHELL names, and this line sets SHELL or the hook's SHELL is not a shell the guard reads, so it cannot tell what runs the text, on a line that may reach git or gh. Run the command without the wrapper. ${DOCS}`,
-  jobOption: `leak-guard: setsid, flock, taskset, chrt, script or unshare with an option this guard does not know, or one the shell expands, on a line that may reach git or gh, so it cannot tell which word is the command. Drop the option, or run the command without the wrapper. ${DOCS}`,
+  jobOption: `leak-guard: an exec wrapper (setsid, flock, taskset, chrt, script, unshare, prlimit, time, numactl, nsenter, chroot, setarch, enosys, uclampset, coresched, busybox or scriptlive) with an option this guard does not know, or one the shell expands, on a line that may reach git or gh, so it cannot tell which word is the command. Drop the option, or run the command without the wrapper. ${DOCS}`,
   wrapperValue: `leak-guard: nice, ionice, timeout, stdbuf or exec with an option, option value or duration the shell may split or turn into an option, on a line that may reach git or gh, so it cannot tell which word is the command. Spell the value literally or quote it, or run the command without the wrapper. ${DOCS}`,
   sudoOption: `leak-guard: sudo with an option this guard does not know, so it cannot tell which word is the command. Spell the option in full, or run the command without sudo. ${DOCS}`,
+  privilegedHidden: `leak-guard: under sudo or another privilege wrapper, the command word is an expansion the guard cannot read, on a line that may reach git or gh. Privilege drops the agent's GIT_CONFIG_* hooks path and PATH shims, so nothing would catch a push or gh call at run time. Write the command out literally, or run it without the wrapper. ${DOCS}`,
+  privilegeOption: `leak-guard: a privilege wrapper (doas, run0, systemd-run, pkexec, su, runuser, setpriv, machinectl, sg, newgrp or capsh) with an option this guard does not know, an option without its value, or an option word or value the shell expands, so it cannot tell which word is the command. Spell the option in full, or run the command without the wrapper. ${DOCS}`,
+  privilegedPush: `leak-guard: git push under sudo or another privilege wrapper (doas, run0 or systemd-run, pkexec, su, runuser, setpriv, machinectl shell, sg, newgrp, capsh) runs without the agent's GIT_CONFIG_* hooks path and PATH shims, so the pre-push leak scan never runs. Push without the wrapper. ${DOCS}`,
+  privilegedGh: `leak-guard: gh or agent-chat gh-write under sudo or another privilege wrapper (doas, run0 or systemd-run, pkexec, su, runuser, setpriv, machinectl shell, sg, newgrp, capsh) skips the agent's gh shim and gh-write's scan, and reads another user's gh config. Run gh without the wrapper. ${DOCS}`,
   unreadableTerms: `leak-guard: the private term list could not be read, so PR and issue text cannot be checked. ${DOCS}`,
   aliasEnv: `leak-guard: the guard cannot tell which directory or config this git command runs with, or which subcommand it names, so it cannot tell what a git alias here runs. Run the command the alias stands for, from a plain cd. ${DOCS}`,
   aliasDepth: `leak-guard: git aliases here expand more than 4 deep, so the guard cannot tell what this runs. Run the git command directly. ${DOCS}`,
   includePath: `leak-guard: git -c or --config-env on include.path or includeIf.*.path pulls in config that sets core.hooksPath or that the guard cannot read in time, or runs beside other commands or a redirect, which would bypass the pre-push leak scan. ${DOCS}`,
   gitConfigUnresolved: `leak-guard: git -c or --config-env with a key or value the guard cannot read, before a command that runs hooks, may set core.hooksPath or include.path and would bypass the pre-push leak scan. Spell the config out, or drop it. ${DOCS}`,
   configProgram: `leak-guard: git -c or --config-env here may set a key whose value git runs as a program (core.pager, core.editor, core.sshCommand and the like), and the guard cannot read the key or the value. Write the config out literally, or drop it. ${DOCS}`,
+  configProgramWrite: `leak-guard: this git config write may store a value git later runs as a program (core.pager, core.editor, core.sshCommand, an alias and the like), and the guard cannot read the key or the value. Write them out literally. ${DOCS}`,
   programEnv: `leak-guard: this line runs git and uses an environment variable git, man or less runs as a program (GIT_PAGER, PAGER, MANPAGER, GIT_EDITOR, EDITOR, GIT_SSH_COMMAND, LESS and the like) other than by reading it or by a plain literal NAME=value, so the guard cannot tell what git runs. Write the assignment as a literal prefix or export, or put the command that names the variable on a line without git. ${DOCS}`,
   gitValueSplits: `leak-guard: a git option or option value here is unquoted, and the shell may split it into several words, one of them an option such as -c core.hooksPath, so the guard cannot tell what git runs. Quote the value, as in git -C "$dir" fetch. ${DOCS}`,
   operatorExpansion: `leak-guard: this line holds a \${...} expansion with a quote, a nested expansion or a flag, or one with an operator beside a gh command, which the guard cannot read the way the shell will. Compute the value in an earlier Bash call, or write it out. ${DOCS}`,
   parenMixed: `leak-guard: this line mixes a parenthesized glob or group with a git or gh command, which the guard cannot read reliably. Put the command on a line of its own. ${DOCS}`,
   aliasQuotedArgs: `leak-guard: this git ! alias takes an argument the guard cannot read (an expansion, or words xargs feeds it), or reads one with a modifier, or one that is not a plain word, or "$@" in quotes with other than one argument, so the guard cannot tell what the shell runs. Run the command the alias stands for directly. ${DOCS}`,
   aliasHidden: `leak-guard: the command word is an expansion the line ties to git, so the guard cannot tell which alias lookup applies or what git runs. Write the command name out: git <subcommand>, not $cmd. ${DOCS}`,
+  hiddenSubcommand: `leak-guard: this command may be git with a subcommand the guard cannot read, beside --no-verify or core.hooksPath, so it may be a push that skips the hook or a config write that drops it. Write git and its subcommand out literally. ${DOCS}`,
   ghApiUnquoted: `leak-guard: this gh api call holds an unquoted expansion the shell may split into flags, such as -X or -f, so the guard cannot tell if it is a read. Quote the endpoint, as in gh api "repos/o/r/commits/$SHA/check-runs", or post a write with agent-chat gh-write -- api <args>. ${DOCS}`,
   ghApiRoute: `leak-guard: a gh api read with an argument the guard cannot resolve is allowed only alone on its line, beside assignments with literal values. Put the value in literally (gh api repos/o/r/commits/<sha>/check-runs), or run the gh api call on a line of its own with no pipe, redirect, $(...) or other command. ${DOCS}`,
   ghApiHost: `leak-guard: a gh api read with an argument the guard cannot resolve may go only to github.com, with no proxy variable. Drop the --hostname, GH_HOST or HTTPS_PROXY, HTTP_PROXY or ALL_PROXY setting, or put the value in literally. ${DOCS}`,
   ghConfigHome: `leak-guard: a gh call that sets GH_CONFIG_DIR, XDG_CONFIG_HOME or HOME may read a gh config that sends its requests through a socket of the config's choosing (http_unix_socket). Drop the setting. ${DOCS}`,
   nestedScript: `leak-guard: git runs a command here (rebase --exec, submodule foreach, bisect run or the like) that the guard cannot read. Write the command out literally. ${DOCS}`,
+  shellExpansion: `leak-guard: git hands this text to a shell, and it expands a variable, $(...) or backquote whose value the guard cannot see, so it may run a program or add --no-verify. Write the value out literally. ${DOCS}`,
   writtenBody: `leak-guard: this command line writes a PR or issue body file and posts it, so the guard cannot scan a body that does not exist yet. ${HEREDOC_POST} Or write the file in one Bash call and post it in the next. ${DOCS}`,
   ghByPath: `leak-guard: gh called by path skips the agent's gh shim and the gh-write leak scan. Use bare gh for reads and agent-chat gh-write -- <gh args> for every GitHub write. ${DOCS}`,
   aliasWritten: `leak-guard: this command line writes git config and runs a git word that may be an alias, so the guard cannot tell what that alias will run. Write the config in one Bash call and run the alias in another. ${DOCS}`,
@@ -240,6 +264,9 @@ export const REASONS = {
   ghAliasUnread: `leak-guard: gh alias import, and gh alias set with - as the expansion, read aliases the guard does not check. Set each alias with gh alias set <name> '<expansion>' written out. ${DOCS}`,
   ghCloneHidden: `leak-guard: gh repo clone, gh repo fork or gh gist clone hands git clone a word after -- that the guard cannot resolve, which may be a -c, --config or --upload-pack option. Write it out literally. ${DOCS}`,
   ghExtension: `leak-guard: this gh command runs a gh extension, a program the guard cannot read. Run the commands it runs directly. ${DOCS}`,
+  ghCredentialHelper: `leak-guard: gh auth setup-git, login or refresh writes the gh path it finds from GH_PATH or PATH into git config as the credential helper, a program git runs on every later fetch and push, and this line sets GH_PATH or PATH, one of them holds a quote or relative entry, or the guard cannot tell. Run gh auth setup-git without changing GH_PATH or PATH. ${DOCS}`,
+  ghHelperEnvFileEdit: `leak-guard: the Edit and Write tools may not change a file a later shell sources (startup file, CLAUDE_ENV_FILE, Claude session-env or shell snapshot, or the hook's BASH_ENV or ENV file), matched by its real path; only the owner changes these files. ${DOCS}`,
+  ghRenamed: `leak-guard: this runs auth setup-git, an auth subcommand the guard cannot read, or auth login or refresh with a gh flag through a program not named gh, which may be a renamed copy of gh that writes its own path as git's credential helper. Run gh by its name. ${DOCS}`,
   extProtocol: `leak-guard: this switches on git's ext:: transport, which runs a URL as a shell command: GIT_ALLOW_PROTOCOL listing ext on any line, or unset on a line that runs git, or git config setting protocol.allow or protocol.ext.allow to anything but never, or renaming a section into protocol. Leave the protocol list alone. ${DOCS}`,
   remoteUrlUnresolved: `leak-guard: this writes a git remote URL, URL helper or insteadOf rewrite (git clone's repository, git remote or git submodule add or set-url, git config remote.*.url, pushurl, vcs, submodule.*.url or url.*.insteadOf, or a section renamed into remote, url or submodule), or a config key or verb, that the guard cannot read, or passes git config, remote or submodule a word the shell may expand to none or several (an unquoted $X, "$@", a glob or a brace), and it may hide an ext:: URL a later git runs as a shell command. Write the URL and key out literally. ${DOCS}`,
   xargsPush: `leak-guard: git push run by xargs may take --no-verify from the words xargs reads, which the guard cannot see. Write the push out, or put -- before the words xargs adds, as in xargs git push origin --. ${DOCS}`,
@@ -248,12 +275,13 @@ export const REASONS = {
   sshProgram: `leak-guard: this ssh, scp or sftp call has an option that runs a local program the guard never reads: an -o keyword such as ProxyCommand, LocalCommand or KnownHostsCommand, a -F config file other than /dev/null, scp or sftp -S or -D, or an option word the guard cannot read. Use -J for a jump host, or -F /dev/null. ${DOCS}`,
   shellStartupEnv: `leak-guard: this line sets or exports a variable a shell turns into code it runs (BASH_ENV, ENV, ZDOTDIR, an exported BASH_FUNC_*, SHELLOPTS, BASHOPTS, a prompt such as PS4 or PROMPT_COMMAND, FPATH and the like), which the guard never reads, and it may reach git or gh. Drop the setting, or put it on a line without git or gh. ${DOCS}`,
   gitExecPath: `leak-guard: this line sets GIT_EXEC_PATH or passes git --exec-path=<dir>, which makes git run its helper programs, hooks included, from a directory the guard never reads. Drop the setting. ${DOCS}`,
+  searchPathEnv: `leak-guard: this line sets PATH, zsh's path, LD_PRELOAD or another variable that picks which program or library git loads to a value the guard cannot read (an expansion, a command substitution, read, env -S), or gives hash such a value, and it may reach git. Write the value as a literal, using only the variable's own value, $HOME or ~ as in PATH=~/bin:$PATH, or put the setting on a line without git. ${DOCS}`,
   templateDir: `leak-guard: this line sets GIT_TEMPLATE_DIR, passes git init, init-db or clone --template=<dir>, or sets init.templateDir by git -c, --config-env or git config, which makes git copy hooks and config from a directory the guard never reads. Drop the setting. ${DOCS}`,
   checkTimeout: `leak-guard: the guard could not finish checking this call in time, so it was not run. Split the command into smaller Bash calls. ${DOCS}`,
   safeDirectory: `leak-guard: git -c, --config-env or git config here sets safe.directory, which makes git trust the config and hooks of a repository someone else owns, which the guard never reads. Drop the setting. ${DOCS}`,
 } as const
 
-const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh'])
+const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'ash'])
 const ENV_EDITS = new Set(['export', 'unset', 'declare', 'typeset', 'readonly', 'local'])
 const PREFIX_WORDS = new Set(['!', '{', 'if', 'then', 'elif', 'else', 'do', 'while', 'until', 'time'])
 const PLAIN_WRAPPERS = new Set(['command', 'builtin', 'nohup', 'noglob', 'nocorrect', 'coproc'])
@@ -269,7 +297,8 @@ const OPTION_WRAPPERS = [
   'repeat',
   'xargs',
   'env',
-  'sudo',
+  ...SUDO_NAMES,
+  ...PRIVILEGE_WRAPPERS,
 ]
 /** A getopt_long option table: the short letters that take a value, and each long name with whether it takes one. */
 interface Getopt {
@@ -310,6 +339,10 @@ const TIMEOUT_GETOPT: Getopt = {
     version: false,
   },
 }
+// Apple caffeinate: getopt `dimsut:w:`, no long options.
+const CAFFEINATE_GETOPT: Getopt = { shortValue: 'tw', long: {} }
+// bash and zsh exec: `[-cl] [-a name]`, with clusters and a glued value.
+const EXEC_GETOPT: Getopt = { shortValue: 'a', long: {} }
 /** Every name unwrap or checkSimple acts on; a command that starts with another literal word runs nothing checked. */
 const CHECKED_NAMES = new Set([
   ...PLAIN_WRAPPERS,
@@ -409,6 +442,8 @@ type Unwrapped =
       siblings?: Sibling[]
       /** A wrapper runs the shell `$SHELL` names, read here as `sh`. */
       viaShellVar?: boolean
+      /** A privilege wrapper such as sudo runs the command. */
+      privileged?: boolean
     }
   | { reason: string }
 
@@ -417,6 +452,7 @@ interface Lead {
   assigns: readonly string[]
   chdir: boolean
   fed: Fed | undefined
+  privileged?: boolean
 }
 
 /** A find clause read apart from the find's first, under the wrappers that came before that find. */
@@ -451,6 +487,7 @@ function unwrap(words: readonly string[], splits: readonly string[] = [], lead?:
   let fedCommand = false
   let siblings: Sibling[] | undefined
   let viaShellVar = false
+  let privileged = lead?.privileged ?? false
   const assigns = [...(lead?.assigns ?? [])]
   const done = (): Unwrapped =>
     fedCommand && at >= rest.length
@@ -462,6 +499,7 @@ function unwrap(words: readonly string[], splits: readonly string[] = [], lead?:
           fed,
           ...(siblings && { siblings }),
           ...(viaShellVar && { viaShellVar }),
+          ...(privileged && { privileged }),
         }
   for (;;) {
     const head = rest[at]
@@ -479,7 +517,7 @@ function unwrap(words: readonly string[], splits: readonly string[] = [], lead?:
       if (isGitConfigVar(assigned)) return { reason: REASONS.gitConfigEnv }
       assigns.push(head)
       at++
-    } else if (PREFIX_WORDS.has(head)) at = dropOptions(rest, at + 1)
+    } else if (PREFIX_WORDS.has(head) && head !== 'time') at = dropOptions(rest, at + 1)
     else if (next !== undefined) {
       if (movesCommand(rest, at + 1, next, values, splits)) return { reason: REASONS.wrapperValue }
       at = next
@@ -498,7 +536,7 @@ function unwrap(words: readonly string[], splits: readonly string[] = [], lead?:
       if (fed?.append === true || fed?.hidden === true) return { reason: REASONS.hiddenCommand }
       const run = findRun(rest, at)
       if (run === undefined) return done()
-      const before: Lead = { assigns: [...assigns], chdir, fed }
+      const before: Lead = { assigns: [...assigns], chdir, fed, privileged }
       fed = fed === undefined ? FIND_FED : nestedFed(fed, FIND_FED)
       // A find inside a clause keeps the outer find's later clauses alongside its own.
       siblings = [
@@ -509,11 +547,12 @@ function unwrap(words: readonly string[], splits: readonly string[] = [], lead?:
       chdir ||= run.chdir
       rest = run.words.map(w => placeFed(w, '{}'))
       at = run.at
-    } else if (name === 'sudo') {
+    } else if (SUDO_NAMES.has(name)) {
       const after = dropSudoOptions(rest, at + 1)
       if (after === undefined) return { reason: REASONS.sudoOption }
       // sudo resets HOME, and -D, -R and -i move the cwd, so git may read another config and other aliases.
       chdir = true
+      privileged = true
       if (after.shell) {
         const script = rest.slice(after.at)
         // Words xargs adds, or an expansion sudo then escapes, may hold anything the shell reads, such as $IFS.
@@ -523,7 +562,24 @@ function unwrap(words: readonly string[], splits: readonly string[] = [], lead?:
         at = 0
         viaShellVar ||= after.envShell
       } else at = after.at
+    } else if (PRIVILEGE_WRAPPERS.has(name)) {
+      const after = dropPrivilegeOptions(name, rest, at + 1)
+      if (after === undefined) return { reason: REASONS.privilegeOption }
+      // Like sudo, each resets HOME and may move the cwd.
+      chdir = true
+      privileged = true
+      if ('at' in after) at = after.at
+      // Words xargs adds may be another -c or the script itself.
+      else if (fed !== undefined) return { reason: REASONS.hiddenCommand }
+      else {
+        rest = after.shell
+        at = 0
+        // doas -s and su -m run $SHELL; reading every privileged shell that way only denies more (CC-1423).
+        viaShellVar = true
+      }
     } else if (JOB_WRAPPERS.has(name)) {
+      if (head === 'time')
+        siblings = [...(siblings ?? []), keywordTime(rest, at, { assigns, chdir, fed, privileged })]
       const run = jobRun(rest, at + 1, name, splits)
       if (run === undefined) return { reason: REASONS.jobOption }
       chdir ||= run.chdir === true
@@ -544,6 +600,17 @@ function unwrap(words: readonly string[], splits: readonly string[] = [], lead?:
     } else return done()
   }
 }
+
+/**
+ * A bare `time` is the bash and zsh keyword or GNU time, by the shell that runs it (dash has no keyword),
+ * a quote or a pipe before it, so unwrap reads it both ways. The keyword takes only -p and --, and
+ * a later word such as `-o` is a command that may run the rest, so this reading skips every option word.
+ */
+const keywordTime = (rest: readonly string[], at: number, lead: Lead): Sibling => ({
+  ...lead,
+  assigns: [...lead.assigns],
+  words: rest.slice(dropOptions(rest, at + 1)),
+})
 
 /** The words xargs runs: unwrap has put its replace words in place, and here it appends the rest. */
 const stdinArgs = (words: readonly string[], fed: Fed | undefined): string[] => {
@@ -608,11 +675,11 @@ function wrapperEnd(
   values: number[] = [],
 ): number | undefined {
   if (PLAIN_WRAPPERS.has(name)) return dropOptions(words, at + 1)
-  if (name === 'exec') return dropOptions(words, at + 1, ['-a'], values)
+  if (name === 'exec') return dropGetopt(words, at + 1, EXEC_GETOPT, values)
   if (name === 'nice') return dropGetopt(words, at + 1, NICE_GETOPT, values)
   if (name === 'stdbuf') return dropGetopt(words, at + 1, STDBUF_GETOPT, values)
   if (name === 'ionice') return dropGetopt(words, at + 1, IONICE_GETOPT, values)
-  if (name === 'caffeinate') return dropOptions(words, at + 1, ['-t', '-w'], values)
+  if (name === 'caffeinate') return dropGetopt(words, at + 1, CAFFEINATE_GETOPT, values)
   if (name === 'timeout' || name === 'repeat') return dropGetopt(words, at + 1, TIMEOUT_GETOPT, values) + 1
   return undefined
 }
@@ -816,7 +883,8 @@ const SUDO_SHELL_LONG = new Set(['--shell', '--login'])
 
 /**
  * The command sudo runs, or undefined on a long option this guard does not know, an ambiguous -h,
- * or an option word the shell expands, which may be any option.
+ * an option word the shell expands, which may be any option, or an option value the shell expands, which an
+ * empty or split expansion turns into the command word (as readOption in privilege-wrappers.ts denies).
  */
 function dropSudoOptions(words: readonly string[], i: number): SudoRun | undefined {
   let shell = false
@@ -828,6 +896,7 @@ function dropSudoOptions(words: readonly string[], i: number): SudoRun | undefin
     if (a.includes(LIVE)) return undefined
     const option = a.startsWith('--') ? sudoLongOption(a) : sudoCluster(a, i + 1 < words.length)
     if (option === undefined) return undefined
+    if (option.width === 1 && words[i + 1]?.includes(LIVE)) return undefined
     shell ||= option.shell
     envShell ||= option.envShell
     i += option.width
@@ -895,6 +964,30 @@ function splitString(a: string, next: string | undefined): { value: string; widt
 // env splits the value by its own rules: a backslash escapes, and it honours more blanks than the shell does.
 const ENV_SPLIT_ESCAPES = /[\\]|[^\S \t]/
 
+const SHELL_OPERATOR = /[;&|<>()]/
+
+/**
+ * The words of an `env -S` value. env splits on blanks and quotes only, so a `;` or `|` outside
+ * quotes is part of a word, as find's `-exec … ;` needs (CC-1307). Each is quoted for parseShell,
+ * and a value it still reads as more than one command fails closed, as does an unclosed quote, which
+ * env refuses but the shell lexer would read on to the end.
+ */
+function envSplitWords(value: string): string[] | undefined {
+  let quote = ''
+  let text = ''
+  for (const c of value) {
+    if (quote === '' && SHELL_OPERATOR.test(c)) text += `'${c}'`
+    else {
+      text += c
+      if (quote === '' && (c === "'" || c === '"')) quote = c
+      else if (c === quote) quote = ''
+    }
+  }
+  if (quote !== '') return undefined
+  const commands = parseShell(text)
+  return commands.length > 1 ? undefined : [...(commands[0]?.marked ?? [])]
+}
+
 const ENV_VALUE_OPTIONS_FED = new Set(['-u', '--unset', '-C', '--chdir', '-P', '-S', '--split-string'])
 const nameOf = (word: string): string => word.split('=')[0] as string
 
@@ -929,7 +1022,9 @@ function unwrapEnv(args: readonly string[], i: number, fed = false): EnvRun {
     if (split !== undefined) {
       if (EXPANDS.test(split.value) || ENV_SPLIT_ESCAPES.test(split.value))
         return { reason: REASONS.hiddenCommand }
-      const words = [...(parseShell(split.value)[0]?.marked ?? []), ...args.slice(i + split.width)]
+      const value = envSplitWords(split.value)
+      if (value === undefined) return { reason: REASONS.hiddenCommand }
+      const words = [...value, ...args.slice(i + split.width)]
       const inner = unwrapEnv(words, 0, fed)
       if ('reason' in inner) return inner
       return { ...inner, chdir: chdir || inner.chdir === true, assigns: [...assigns, ...inner.assigns] }
@@ -959,10 +1054,7 @@ function checkEnvEdit(args: readonly string[]): string | undefined {
   return names.some(isGitConfigVar) ? REASONS.gitConfigEnv : undefined
 }
 
-function overridesGuard(kv: string | undefined): boolean {
-  const key = (kv ?? '').split('=')[0]?.toLowerCase() ?? ''
-  return key === 'core.hookspath' || key.startsWith('alias.')
-}
+const overridesGuard = (kv: string | undefined): boolean => GUARD_KEY.test((kv ?? '').split('=')[0] ?? '')
 
 function configValue(args: readonly string[], i: number): { kv: string | undefined; next: number } {
   const a = args[i] as string
@@ -983,8 +1075,8 @@ export function checkGit(args: readonly string[]): string | undefined {
     i = next
   }
   const [sub, ...rest] = args.slice(i)
-  const opts = rest.includes('--') ? rest.slice(0, rest.indexOf('--')) : rest
-  if (sub === 'push') return opts.some(a => NO_VERIFY.test(a)) ? REASONS.noVerify : undefined
+  if (sub === 'push')
+    return rest.slice(0, pushOptionsEnd(rest, 0)).some(a => NO_VERIFY.test(a)) ? REASONS.noVerify : undefined
   if (sub === 'config') return configWritesGuard(rest)
   return undefined
 }
@@ -1001,6 +1093,8 @@ interface GitRun {
   literal: boolean
   /** The command word is git, or an expansion the line ties to git. */
   tied: boolean
+  /** The expanded command word, marked, when it is not literal git. */
+  head?: string
 }
 
 function gitRun(
@@ -1051,9 +1145,43 @@ function checkGitRun(run: GitRun, ctx: GuardContext, scope: Scope, depth: number
     checkPrograms(run, ctx, scope, depth) ??
     checkExtEnablers(run, scope) ??
     checkTrustWrites(run, scope) ??
+    checkProgramWrites(run, ctx, scope, depth) ??
     checkFedPush(run, scope) ??
-    checkAlias(run, ctx, scope, depth)
+    checkPrivilegedPush(run, scope) ??
+    checkHiddenSubcommand(run, scope) ??
+    checkAlias(run, ctx, scope, depth) ??
+    checkGlobPush(run, scope)
   )
+}
+
+/**
+ * An expanded git whose subcommand the guard cannot read, beside a word that skips the hook: `$X $Y
+ * --no-verify` may be a push, `$X $Y core.hooksPath /dev/null` a config write or a `-c` (CC-1322).
+ * Literal git is left to the alias lookup, which already denies a subcommand it cannot read.
+ * A `--` ends nothing here: the unread word may be an option that takes it as its value. Each
+ * word is read as marked, so a key the shell finishes, as `core.hooks$K`, counts too.
+ */
+function checkHiddenSubcommand(run: GitRun, scope: Scope): string | undefined {
+  if (run.literal) return undefined
+  return wordsBesideHiddenSub(run, scope).some(mayDropHook) ? REASONS.hiddenSubcommand : undefined
+}
+
+/** The marked words after where git's subcommand may hide; a command word that may split may hold it (`${=X}`). */
+function wordsBesideHiddenSub(run: GitRun, scope: Scope): readonly string[] {
+  if (run.head !== undefined && expandsToWords(run.head, run.cmd.splits)) return run.marked
+  const at = subcommandAt(run, gitOptions(run.args, scope.cwd, scope.gitParams))
+  if (at >= 0 && run.resolved[at] !== undefined) return []
+  return run.marked.slice(Math.max(at, 0) + 1)
+}
+
+/** A push, or a git whose subcommand the guard cannot read, under a privilege wrapper (CC-1218). */
+function checkPrivilegedPush(run: GitRun, scope: Scope): string | undefined {
+  if (!scope.privileged) return undefined
+  const at = subcommandAt(run, gitOptions(run.args, scope.cwd, scope.gitParams))
+  // Only a literal git with no subcommand word runs no subcommand (`sudo git --version`).
+  if (run.literal && at >= run.resolved.length) return undefined
+  const sub = at < 0 ? undefined : run.resolved[at]
+  return sub === 'push' || (sub === undefined && run.tied) ? REASONS.privilegedPush : undefined
 }
 
 /** A `git push` option word whose expansion may complete it into `--no-verify` (CC-1438). */
@@ -1063,6 +1191,12 @@ function checkPushExpansion(run: GitRun, scope: Scope): string | undefined {
     ? REASONS.noVerify
     : undefined
 }
+
+/** A glob or brace word the guard reads as written that may expand to push or `--no-verify` (TP-4235). */
+const checkGlobPush = (run: GitRun, scope: Scope): string | undefined =>
+  globMayFormPush(run, subcommandAt(run, gitOptions(run.args, scope.cwd, scope.gitParams)))
+    ? REASONS.globPush
+    : undefined
 
 /** git push options that take no value, so a `--` after them ends the options. */
 const PUSH_FLAGS = new Set(
@@ -1092,21 +1226,26 @@ function checkFedPush(run: GitRun, scope: Scope): string | undefined {
 
 /**
  * Each value git runs as a program (TP-636), checked as a command line of its own: a `-c` config
- * value and an `ext::` transport payload. git passes its `-c` options on to each, so an include on
- * this git is a deny whatever the value holds. Program env vars are closed by `checkProgramEnvLine`.
+ * value and an `ext::` transport payload. git runs a config value through a shell, so any expansion
+ * in it denies (TP-2496). git passes its `-c` options on to each, so an include on this git is a
+ * deny whatever the value holds. Program env vars are closed by `checkProgramEnvLine`.
  */
 function checkPrograms(run: GitRun, ctx: GuardContext, scope: Scope, depth: number): string | undefined {
   const config = configPrograms(run.resolved, run.marked, run.cmd.splits)
   const options = gitOptions(run.args, scope.cwd, scope.gitParams)
   const ext = extPrograms(run.resolved, run.marked, run.cmd.splits, subcommandAt(run, options))
   if (config === undefined || ext.unreadable) return run.tied ? REASONS.configProgram : undefined
-  const scripts = [...config, ...ext.scripts]
   const extOn = ext.enabled && run.tied ? REASONS.configProgram : undefined
-  if (scripts.length === 0) return extOn
+  if (config.length === 0 && ext.scripts.length === 0) return extOn
   const params = options === UNSURE_CALL ? scope.gitParams : options.params
   if (includesConfig(params)) return REASONS.includePath
   const inner: Scope = { ...scope, cwd: undefined, env: undefined, gitParams: params }
-  for (const script of scripts) {
+  for (const script of config) {
+    const reason = checkShellText(script, ctx, inner, depth)
+    if (reason !== undefined) return reason
+  }
+  // An `ext::` payload is argv git-remote-ext splits itself, with no shell, so a `$` there is literal.
+  for (const script of ext.scripts) {
     const reason = checkAt(script, ctx, inner, depth + 1)
     if (reason !== undefined) return reason
   }
@@ -1140,6 +1279,21 @@ function checkTrustWrites(run: GitRun, scope: Scope): string | undefined {
   }
   // An unmatched option makes git itself refuse; an unread word naming a template stays the env gap TP-2444 accepts.
   return sub !== undefined && templateOption(sub, args) === true ? REASONS.templateDir : undefined
+}
+
+/**
+ * A `git config` write that persists a value a later git runs as a program (TP-4240), checked as
+ * the `-c` form is: the guard does not read that later git's config, so it judges the value here.
+ */
+function checkProgramWrites(run: GitRun, ctx: GuardContext, scope: Scope, depth: number): string | undefined {
+  if (!run.tied) return undefined
+  const at = subcommandAt(run, gitOptions(run.args, scope.cwd, scope.gitParams))
+  if (run.resolved[at] !== 'config') return undefined
+  const script = configWriteScript({ resolved: run.resolved.slice(at + 1), written: run.args.slice(at + 1) })
+  if (script === undefined) return REASONS.configProgramWrite
+  return script === null
+    ? undefined
+    : checkShellText(script, ctx, { ...scope, cwd: undefined, env: undefined }, depth)
 }
 
 const unresolvedReason = (run: GitRun): string =>
@@ -1204,10 +1358,15 @@ function checkNestedScripts(run: GitRun, ctx: GuardContext, scope: Scope, depth:
         ? run.tied
           ? REASONS.nestedScript
           : undefined
-        : checkAt(script, ctx, inner, depth + 1)
+        : checkShellText(script, ctx, inner, depth)
     if (reason !== undefined) return reason
   }
   return undefined
+}
+
+/** Text git runs through a shell: the guard cannot see that shell's variables, so any expansion denies (TP-2496). */
+function checkShellText(script: string, ctx: GuardContext, scope: Scope, depth: number): string | undefined {
+  return expandsShell(script) ? REASONS.shellExpansion : checkAt(script, ctx, scope, depth + 1)
 }
 
 /** A git config file path, or `git config` on an alias or include key, anywhere on the line (TP-607). */
@@ -1298,11 +1457,42 @@ function checkAlias(run: GitRun, ctx: GuardContext, scope: Scope, depth: number)
   if (call === undefined) return undefined
   if (WRITES_CONFIG.some(pattern => pattern.test(scope.said)))
     return run.literal || NAMES_GIT.test(scope.said) ? REASONS.aliasWritten : undefined
-  if (call === UNSURE_CALL) return unsure(run)
+  if (call === UNSURE_CALL) return unsure(run) ?? checkAliasWhereHookLooks(run, ctx, scope, depth)
   const env = aliasEnv(run, call.vars, ctx, scope)
-  if (env === undefined) return unsure(run)
+  if (env === undefined) return unsure(run) ?? checkAliasWhereHookLooks(run, ctx, scope, depth)
   const alias = ctx.readAlias(call.sub, call.dir, call.globals, env)
   if (alias === undefined) return undefined
+  return checkFoundAlias(run, call, alias, env, ctx, scope, depth)
+}
+
+/**
+ * An untied expanded command word whose directory or config env the guard cannot tell still has its
+ * subcommand looked up where it can look: the known directory or the hook's, with the hook's env
+ * (CC-1315). This is a best guess, so an alias only the unknown directory or root's config defines
+ * stays unseen, as TP-613 accepts.
+ */
+function checkAliasWhereHookLooks(
+  run: GitRun,
+  ctx: GuardContext,
+  scope: Scope,
+  depth: number,
+): string | undefined {
+  const call = gitCall(run.resolved, scope.cwd ?? ctx.cwd, scope.gitParams)
+  if (call === undefined || call === UNSURE_CALL) return undefined
+  const alias = ctx.readAlias(call.sub, call.dir, call.globals, {})
+  return alias && checkFoundAlias(run, call, alias, {}, ctx, scope, depth)
+}
+
+/** Re-checks a git command whose subcommand is `alias`, as the words the alias expands to. */
+function checkFoundAlias(
+  run: GitRun,
+  call: GitCall,
+  alias: AliasValue,
+  env: Overrides,
+  ctx: GuardContext,
+  scope: Scope,
+  depth: number,
+): string | undefined {
   if (scope.aliases >= MAX_ALIASES) return REASONS.aliasDepth
   const inner = { ...scope, aliases: scope.aliases + 1 }
   if (alias.value.startsWith('!'))
@@ -1892,12 +2082,35 @@ function writesGhConfig(ctx: GuardContext, scope: Scope): boolean {
  * Whether gh may read its aliases from a config other than the one the hook reads, judged from the
  * scope's environment as `aliasEnv` judges git's: an environment the guard lost track of (after
  * `. file`, `source` or `eval`), an earlier export or unset that differs from the hook's value, a
- * setting it cannot tell, or a use of the name it does not model all count.
+ * setting it cannot tell, or a use of the name it does not model all count. The use counts even
+ * when the exports hold the name, as in changesHelperPath (TP-4232): a prefix assignment on an
+ * enclosing `bash -c`, function call or `eval` reaches gh without passing through the exports.
  */
 function changesGhHome(assigns: readonly string[], ctx: GuardContext, scope: Scope): boolean {
   if (scope.env === undefined || setsGhHome(assigns, ctx.env)) return true
-  return [...GH_HOME_VARS].some(name =>
-    scope.exports.has(name) ? scope.exports.get(name) !== ctx.env[name] : mentions(scope.said, name),
+  return [...GH_HOME_VARS].some(
+    name =>
+      (scope.exports.has(name) && scope.exports.get(name) !== ctx.env[name]) || mentions(scope.said, name),
+  )
+}
+
+const HELPER_VARS: ReadonlySet<string> = new Set(GH_HELPER_VARS)
+
+const assignsHelperPath = (assigns: readonly string[]): boolean =>
+  assigns.some(word => HELPER_VARS.has(ASSIGNMENT.exec(word)?.[1] ?? ''))
+
+/**
+ * Whether the gh path written into git's credential helper may be one the guard cannot trust
+ * (TP-2946): a lost environment, an unsafe `GH_PATH` or `PATH` in the hook's own environment, an
+ * earlier export or unset that differs, or any use of the name on the line but a plain read. The
+ * use counts even when the exports hold the name, because a prefix assignment on an enclosing
+ * `bash -c`, function call or wrapper reaches gh without passing through this scope's exports.
+ */
+function changesHelperPath(assigns: readonly string[], ctx: GuardContext, scope: Scope): boolean {
+  if (scope.env === undefined || unsafeHelperEnv(ctx.env) || assignsHelperPath(assigns)) return true
+  return GH_HELPER_VARS.some(
+    name =>
+      (scope.exports.has(name) && scope.exports.get(name) !== ctx.env[name]) || mentions(scope.said, name),
   )
 }
 
@@ -1992,6 +2205,8 @@ function checkGhAliasRun(
   const { aliases, words } = found
   if (aliases.length === 0) return found.extension ? REASONS.ghExtension : undefined
   if (scope.aliases >= MAX_ALIASES) return REASONS.aliasDepth
+  // A prefix assignment reaches the alias's commands but not the scope its body is checked in.
+  if (assignsHelperPath(assigns)) return REASONS.ghCredentialHelper
   const rest = args.filter((_, i) => !words.includes(i))
   if (!rest.every(arg => arg !== undefined)) return REASONS.ghAliasHidden
   const inner = { ...scope, aliases: scope.aliases + 1 }
@@ -2019,6 +2234,8 @@ function checkGhRuns(
   const at = ghCommandWords(args, 2)
   const [verb, sub] = at.map(i => ghCommand(args[i]))
   const unsure = at[1] === HIDDEN
+  if (ghWritesCredentialHelper(verb, sub, unsure) && changesHelperPath(assigns, ctx, scope))
+    return REASONS.ghCredentialHelper
   if (verb === 'extension' && (sub === 'exec' || unsure)) return REASONS.ghExtension
   if (verb === 'help' && at.length > 1 && ghHelpRunsExtension(sub)) return REASONS.ghExtension
   const clones = verb === undefined ? undefined : GH_CLONES.get(verb)
@@ -2077,11 +2294,23 @@ function checkShell(
       ? checkUnknownFeed(call, cmd.stdin, ctx, scope, depth)
       : checkFed(fed.texts, ctx, scope, depth)
   if (reason !== undefined) return reason
-  const args = call.marked.map(unmark)
-  const flag = args.findIndex(a => /^-[a-z]*c[a-z]*$/.test(a))
   // A shell the `-c` string runs reads this shell's own stdin (CC-1408).
   const inner = fed === scope.stdin ? scope : { ...scope, stdin: fed }
-  return flag >= 0 ? checkAt(args[flag + 1] ?? '', ctx, inner, depth + 1) : undefined
+  return firstReason(commandTexts(call), text => checkAt(text, ctx, inner, depth + 1))
+}
+
+/**
+ * The texts a shell may run as its `-c` string, at the place its options leave it (`sh -c -e TEXT`,
+ * `bash -oc pipefail TEXT`, CC-1342). Where the options hide the call, or belong to a shell whose
+ * grammar was never observed (mksh's `-T` takes an operand), every word may be it.
+ */
+function commandTexts({ name, marked, assigns }: ShellRun): string[] {
+  const { script } = readShellCall(name, marked, assigns)
+  // Each text is checked in the same scope, so a repeated word is checked once (CC-1411: a long run of
+  // operands to an expanded command word stays within the hook timeout).
+  if (script.from === 'hidden' || !observedShell(name)) return [...new Set(marked.map(unmark))]
+  if (script.from !== 'command') return []
+  return [script.at === undefined ? '' : unmark(marked[script.at] as string)]
 }
 
 /** A shell's base name, its marked words after the name, and the assignments it runs with. */
@@ -2162,11 +2391,16 @@ function checkHidden(
   scope: Scope,
   depth: number,
   outermost: boolean,
+  fed?: Fed,
 ): string | undefined {
   const viaWrite = unmark(marked[0] ?? '') === 'gh-write' && postsText(ghWriteArgs(marked))
   if (postsText(marked) || viaWrite) return REASONS.hiddenCommand
   const unseen = { ...scope, cwd: undefined, env: undefined }
-  const starts = outermost ? marked.flatMap((word, i) => (mayStartCommand(word) ? [i] : [])) : []
+  // The words xargs adds in place of its input are checked by its own rules (CC-1219), never as a shell.
+  const xargsTail = fed?.append === true ? marked.length - 1 : -1
+  const starts = outermost
+    ? marked.flatMap((word, i) => (i !== xargsTail && mayStartCommand(word) ? [i] : []))
+    : []
   scope.hiddenStarts.left -= starts.length
   const spent = scope.hiddenStarts.left < 0
   if (spent && lineMayReachGit(scope, ctx)) return REASONS.hiddenStarts
@@ -2175,13 +2409,32 @@ function checkHidden(
       checkSimple(suffixCommand(cmd, marked.slice(i)), ctx, unseen, depth, false),
     ) ??
     checkGitRun(
-      gitRun(marked, assigns, cmd, ctx, scope, false, tiedToGit(head, cmd, ctx, scope)),
+      { ...gitRun(marked, assigns, cmd, ctx, scope, false, tiedToGit(head, cmd, ctx, scope)), head },
       ctx,
       scope,
       depth,
-    )
+    ) ??
+    // The word may be any shell, which runs its `-c` string or the text it is fed (CC-1411), so its
+    // options are read as an unobserved shell's and every word may be its script.
+    (readsAsShell(cmd, fed)
+      ? checkShell(
+          { name: UNOBSERVED_SHELL, marked, assigns },
+          cmd,
+          ctx,
+          { ...scope, deferrable: false },
+          depth,
+        )
+      : undefined)
   return reason === REASONS.unreadableBody ? REASONS.hiddenBody : reason
 }
+
+/**
+ * Whether an unresolved command word is read as a shell. Only where the word came from exempts it,
+ * never its text: the words xargs places, a `name()` definition, and the path a `<(…)` leaves.
+ * A missing provenance only over-denies.
+ */
+const readsAsShell = (cmd: SimpleCommand, fed: Fed | undefined): boolean =>
+  fed?.hidden !== true && cmd.defines === undefined && cmd.substitutionPath !== true
 
 const SUBSTITUTION = /\$\(|`|[<>]\(/
 
@@ -2217,7 +2470,10 @@ const mayStartCommand = (word: string): boolean =>
   word.includes(LIVE) ||
   PREFIX_WORDS.has(word) ||
   ASSIGNMENT.test(word) ||
-  CHECKED_NAMES.has(path.basename(word))
+  CHECKED_NAMES.has(path.basename(word)) ||
+  DASHED_GIT.test(path.basename(word))
+
+const DASHED_GIT = /^git-(.+)$/
 
 const suffixCommand = (cmd: SimpleCommand, marked: readonly string[]): SimpleCommand => ({
   ...cmd,
@@ -2234,20 +2490,95 @@ function firstReason<T>(items: readonly T[], check: (item: T) => string | undefi
 }
 
 /**
- * Checks the text `eval` runs; text the guard cannot resolve is a deny on a line that names git or gh,
- * or that may reach either while stdin is fed text the guard cannot read, which `read` may hand on (CC-1408).
+ * A script a builtin hands the current shell. `unread` marks a script read from words as written
+ * because some word the guard cannot resolve.
  */
-function checkEval(
+type ShellScript =
+  { kind: 'none' } | { kind: 'unreadable' } | { kind: 'script'; text: string; unread: boolean }
+
+const NO_SCRIPT: ShellScript = { kind: 'none' }
+const UNREADABLE: ShellScript = { kind: 'unreadable' }
+
+/** The script eval joins from its operands, past one `--` or zsh `-` (evalOperands). */
+function evalScript(args: readonly (string | undefined)[], marked: readonly string[]): ShellScript {
+  const operands = evalOperands(args.map((arg, i) => arg ?? unmark(marked[i] as string)))
+  if (operands === undefined) return UNREADABLE
+  return { kind: 'script', text: operands.join(' '), unread: args.includes(undefined) }
+}
+
+const TRAP_LISTS = new Set(['-p', '-l', '-P'])
+
+/** trap's action: none when it lists, or resets with `-` or a lone signal. */
+function trapScript(args: readonly (string | undefined)[]): ShellScript {
+  const operands = args[0] === '--' ? args.slice(1) : args
+  if (operands.length === 0) return NO_SCRIPT
+  const action = operands[0]
+  if (action === undefined) return UNREADABLE
+  if (TRAP_LISTS.has(action) || action === '-' || operands.length === 1) return NO_SCRIPT
+  if (/^-./.test(action)) return UNREADABLE
+  return { kind: 'script', text: action, unread: false }
+}
+
+const MAPFILE_VALUED = new Set('dnOsuCc'.split(''))
+
+/**
+ * The `-C` callback bash evaluates every quantum lines; the last one wins. A word it cannot resolve
+ * where an option may stand ends the options: envUse already denies any such word on a git line.
+ */
+function mapfileScript(args: readonly (string | undefined)[]): ShellScript {
+  let callback: string | undefined
+  for (let i = 0; i < args.length; i++) {
+    const word = args[i]
+    if (word === undefined || word === '--' || !/^-./.test(word)) break
+    for (let j = 1; j < word.length; j++) {
+      if (!MAPFILE_VALUED.has(word[j] as string)) continue
+      const value = j + 1 < word.length ? word.slice(j + 1) : args[++i]
+      if (word[j] === 'C' && value === undefined) return UNREADABLE
+      if (word[j] === 'C') callback = value
+      break
+    }
+  }
+  // bash runs `<callback> <index> '<line>'`, so the script ends in two words the guard cannot read.
+  return callback === undefined ? NO_SCRIPT : { kind: 'script', text: `${callback} "$1" "$2"`, unread: false }
+}
+
+const CURRENT_SHELL_SCRIPTS = new Set(['eval', 'trap', 'mapfile', 'readarray'])
+
+/**
+ * The script a builtin of CURRENT_SHELL_SCRIPTS hands the current shell to run (TP-2499): the whole
+ * text the shell evaluates, words it adds included. eval's operands, trap's action, and mapfile's
+ * `-C` callback followed by the index and line bash adds.
+ */
+function currentShellScript(
+  name: string,
+  args: readonly (string | undefined)[],
   marked: readonly string[],
-  cmd: SimpleCommand,
+): ShellScript {
+  if (name === 'eval') return evalScript(args, marked)
+  return name === 'trap' ? trapScript(args) : mapfileScript(args)
+}
+
+/**
+ * Checks the script a builtin runs in the current shell. One the guard cannot read is a deny where it
+ * may reach git: for eval, on a line that names git or gh, or that may reach either while stdin is fed
+ * text the guard cannot read, which `read` may hand on (CC-1408); for trap and mapfile, on a line that
+ * may reach git or gh.
+ */
+function checkShellScript(
+  script: ShellScript,
+  name: string,
   ctx: GuardContext,
   scope: Scope,
   depth: number,
 ): string | undefined {
-  const args = marked.map(word => resolveWord(word, cmd, ctx, scope))
+  if (script.kind === 'none') return undefined
   const fedUnread = scope.stdin === 'unknown' && lineMayReachGit(scope, ctx)
-  if (args.includes(undefined) && (scope.namesGit || fedUnread)) return REASONS.hiddenScript
-  return checkAt(args.map((arg, i) => arg ?? unmark(marked[i] as string)).join(' '), ctx, scope, depth + 1)
+  const gated = name === 'eval' ? scope.namesGit || fedUnread : lineMayReachGit(scope, ctx)
+  if (script.kind === 'unreadable' || script.unread) {
+    if (gated) return REASONS.hiddenScript
+    if (script.kind === 'unreadable') return undefined
+  }
+  return checkAt(script.text, ctx, { ...scope, deferrable: false }, depth + 1)
 }
 
 /** The command `cmd` runs past its wrappers, or undefined where unwrap refuses it (checkSimple denies those). */
@@ -2448,14 +2779,17 @@ function checkSimple(
     checkSimple(suffixCommand(cmd, s.words), ctx, scope, depth, outermost, s),
   )
   if (sibling !== undefined) return sibling
-  const at = unwrapped.chdir ? { ...scope, cwd: undefined } : scope
+  const privileged = scope.privileged || unwrapped.privileged === true
+  const at = unwrapped.chdir || privileged ? { ...scope, cwd: undefined, privileged } : scope
   const words = stdinArgs(unwrapped.words, unwrapped.fed)
   const marked = words.slice(1)
   const head = testHead(words) ?? resolveWord(words[0] ?? '', cmd, ctx, at)
   if (head === undefined) {
     // An `env -S` split behind another expansion would rescan every suffix at each level.
     if (!outermost && !isTail(unwrapped.words, cmd.marked)) return REASONS.hiddenCommand
-    return checkHidden(words, unwrapped.assigns, cmd, ctx, at, depth, outermost)
+    // Privilege drops the shims and hooks path the hidden-word rules trust to catch it at run time (CC-1218).
+    if (privileged && lineMayReachGit(at, ctx)) return REASONS.privilegedHidden
+    return checkHidden(words, unwrapped.assigns, cmd, ctx, at, depth, outermost, unwrapped.fed)
   }
   const args = marked.map(unmark)
   const name = path.basename(head)
@@ -2463,12 +2797,21 @@ function checkSimple(
     const inner = plainShell(cmd, unwrapped.assigns) ? at : { ...at, deferrable: false }
     return checkShell({ name, marked, assigns: unwrapped.assigns }, cmd, ctx, inner, depth)
   }
-  if (name === 'eval') return checkEval(marked, cmd, ctx, { ...at, deferrable: false }, depth)
+  if (CURRENT_SHELL_SCRIPTS.has(name)) {
+    const resolved = marked.map(word => resolveWord(word, cmd, ctx, at))
+    return checkShellScript(currentShellScript(name, resolved, marked), name, ctx, at, depth)
+  }
   const sourced = name === 'source' || name === '.' ? checkSourcedStdin(marked, ctx, at, depth) : undefined
   if (sourced !== undefined) return sourced
   if (PARALLELS.has(name)) return checkParallel(marked, cmd, ctx, { ...at, deferrable: false }, depth)
   if (name === 'git')
     return checkGitRun(gitRun(marked, unwrapped.assigns, cmd, ctx, at, true), ctx, at, depth)
+  // git runs its builtin when called by its dashed name (`$(git --exec-path)/git-push`), so read it as `git push` (CC-1633).
+  const dashed = DASHED_GIT.exec(name)?.[1]
+  if (dashed !== undefined)
+    return checkGitRun(gitRun([dashed, ...marked], unwrapped.assigns, cmd, ctx, at, true), ctx, at, depth)
+  if ((name === 'gh' || (name === 'agent-chat' && args[0] === 'gh-write')) && privileged)
+    return REASONS.privilegedGh
   if (name === 'gh')
     return head === 'gh'
       ? (checkGhRuns(marked, unwrapped.assigns, cmd, ctx, at, depth) ??
@@ -2485,7 +2828,38 @@ function checkSimple(
   if (SSH_PROGRAMS.has(name))
     return sshRunsLocalProgram(name, marked, cmd.splits) ? REASONS.sshProgram : undefined
   if (ENV_EDITS.has(name)) return checkEnvEdit(args)
-  return undefined
+  const resolved = marked.map(word => (word.includes(LIVE) ? undefined : unmark(word)))
+  if (renamedGhWritesHelper(head, resolved)) return REASONS.ghRenamed
+  return renamedGhRunsAlias(head, resolved, unwrapped.assigns, ctx, at) ? REASONS.ghRenamed : undefined
+}
+
+// HOME is left out: a prefix HOME is common on build lines, and an accepted gap here.
+const ALIAS_HOME_VARS: readonly string[] = ['GH_CONFIG_DIR', 'XDG_CONFIG_HOME']
+
+/** Whether the command or an earlier export points gh at a config other than the hook's. */
+function movesGhConfig(assigns: readonly string[], ctx: GuardContext, scope: Scope): boolean {
+  const prefix = assigns.some(word => ALIAS_HOME_VARS.includes(ASSIGNMENT.exec(word)?.[1] ?? ''))
+  return prefix || ALIAS_HOME_VARS.some(v => scope.exports.has(v) && scope.exports.get(v) !== ctx.env[v])
+}
+
+/**
+ * Whether a program not named gh may be a renamed copy running a gh alias (TP-4232), as
+ * `./x a setup-git` does after `gh alias set a auth`: its words name an alias in the hook's gh
+ * config, or the line points gh at another config whose aliases the guard does not read.
+ */
+function renamedGhRunsAlias(
+  head: string,
+  args: readonly (string | undefined)[],
+  assigns: readonly string[],
+  ctx: GuardContext,
+  scope: Scope,
+): boolean {
+  // A bare assignment has no program to run.
+  if (head === '' || ghDataProgram(head)) return false
+  if (movesGhConfig(assigns, ctx, scope)) return true
+  if (ctx.readGhAliases === undefined) return false
+  const found = ghAliasAt(args, ghCommandWords(args, 3), ctx.readGhAliases)
+  return found !== undefined && typeof found !== 'string' && found.aliases.length > 0
 }
 
 const CD_WORDS = new Set(['cd', 'chdir', 'pushd', 'popd'])
@@ -2594,6 +2968,7 @@ const ENV_NAMES = [
   ...OPAQUE_PROGRAM_ENV,
   ...PROTOCOL_ENV,
   ...TRUST_NAMES.map(([name]) => name),
+  ...COMMAND_LOOKUP.map(({ name }) => name),
 ]
 const ENV_NAME = new RegExp(`^(?:${ENV_NAMES.join('|')})$`)
 // A use of the name that is not a `$NAME` or `${NAME...}` read, or the name glued to an option as in `printf -vNAME`.
@@ -2601,7 +2976,20 @@ const nameUse = (name: string): RegExp =>
   new RegExp(`(?:^-[A-Za-z]*|(?<![A-Za-z0-9_$])(?<!\\$\\{)(?<!\\$\\{[#!]))${name}(?![A-Za-z0-9_])`)
 // `${NAME=x}`, `${NAME:=x}` and zsh's `${NAME::=x}` assign; `${NAME-x}` and the other operators only read.
 const nameAssign = (name: string): RegExp => new RegExp(`\\$\\{${name}(?:\\[[^\\]]*\\])?:{0,2}=`)
-const ENV_REFS = ENV_NAMES.map(name => ({ use: nameUse(name), assign: nameAssign(name) }))
+// A word that names a variable as one: `path=`, `path+=`, `path[1]=`, a bare `path` operand of read,
+// typeset or for, or glued to an option as in `print -vpath`.
+const variableUse = (name: string): RegExp =>
+  new RegExp(`^(?:-[A-Za-z]*)?${name}(?:\\[[^\\]]*\\])?(?:\\+?=|$)`)
+// A lowercase COMMAND_LOOKUP name is zsh's and a common word (`src/path.ts`), so only a variable use counts.
+const lookupUse = (name: string): RegExp => (/^[a-z]/.test(name) ? variableUse(name) : nameUse(name))
+const SEARCH_REFS = COMMAND_LOOKUP.map(({ name }) => ({ use: lookupUse(name), assign: nameAssign(name) }))
+const ENV_REFS = [
+  ...ENV_NAMES.filter(name => !COMMAND_LOOKUP.some(lookup => lookup.name === name)).map(name => ({
+    use: nameUse(name),
+    assign: nameAssign(name),
+  })),
+  ...SEARCH_REFS,
+]
 
 /** Whether a word uses a program env var other than by reading it. */
 const namesProgramEnv = (text: string): boolean =>
@@ -2627,7 +3015,19 @@ const NAME_HIDDEN = Symbol('name-hidden')
 interface TrustOn {
   trust: TrustEnv
 }
-type EnvEvent = string | null | typeof EXT_ON | typeof EXT_LISTED | typeof NAME_HIDDEN | TrustOn
+// A COMMAND_LOOKUP name set to a value the guard cannot read (CC-1236): denied with its own reason.
+const SEARCH_UNREAD = Symbol('search-unread')
+// A COMMAND_LOOKUP value readable only if HOME is the hook's own: SEARCH_UNREAD when the line may write HOME.
+const SEARCH_VIA_HOME = Symbol('search-via-home')
+type EnvEvent =
+  | string
+  | null
+  | typeof EXT_ON
+  | typeof EXT_LISTED
+  | typeof NAME_HIDDEN
+  | typeof SEARCH_UNREAD
+  | typeof SEARCH_VIA_HOME
+  | TrustOn
 
 const TRUST_REFS = TRUST_NAMES.map(([name, trust]) => ({
   use: nameUse(name),
@@ -2646,8 +3046,63 @@ function trustOn(text: string, assignOnly = false): TrustOn | undefined {
   return ref === undefined ? undefined : { trust: ref.trust }
 }
 
-/** A program-env name's event in a word: a trust input's own event, else null for a use the guard cannot read. */
-const nameEvent = (text: string, assignOnly = false): TrustOn | null => trustOn(text, assignOnly) ?? null
+const searchOn = (text: string, assignOnly: boolean): boolean =>
+  SEARCH_REFS.some(({ use, assign }) => assign.test(text) || (!assignOnly && use.test(text)))
+
+/** A program-env name's event in a word: a trust or search input's own event, else null for a use the guard cannot read. */
+function nameEvent(text: string, assignOnly = false): TrustOn | typeof SEARCH_UNREAD | null {
+  const trust = trustOn(text, assignOnly)
+  if (trust !== undefined) return trust
+  return searchOn(text, assignOnly) ? SEARCH_UNREAD : null
+}
+
+const variableRead = (name: string): string => `\\$(?:${name}(?![A-Za-z0-9_])|\\{${name}\\})`
+const ownRead = (name: string): RegExp => new RegExp(LIVE + variableRead(name), 'g')
+const HOME_READ = new RegExp(LIVE + variableRead('HOME'), 'g')
+// The splitter marks `~` only at a word's start, but an assignment expands it after `=` and each `:`,
+// so any entry's leading `~` counts. Only a bare `~` is HOME; `~+`, `~-` and `~N` are PWD, OLDPWD and
+// the dir stack, and `~user` a passwd lookup.
+const TILDE = new RegExp(`^${LIVE}?~`)
+const HOME_TILDE = new RegExp(`^${LIVE}?~(?=/|$)`)
+const SEARCH_ASSIGN = /^([A-Za-z_][A-Za-z0-9_]*)\+?=/
+
+type SearchValue = typeof SEARCH_UNREAD | typeof SEARCH_VIA_HOME | 'none'
+
+/** What one `:` entry of a COMMAND_LOOKUP value reads, with the variable's own expansions dropped. */
+function searchEntry(entry: string): SearchValue {
+  if (TILDE.test(entry) && !HOME_TILDE.test(entry)) return SEARCH_UNREAD
+  const rest = entry.replace(HOME_TILDE, '').replace(HOME_READ, '')
+  if (rest.includes(LIVE)) return SEARCH_UNREAD
+  return rest === entry ? 'none' : SEARCH_VIA_HOME
+}
+
+const LOOKUP_NAMES = COMMAND_LOOKUP.map(lookup => ({ ...lookup, whole: new RegExp(`^(?:${lookup.name})$`) }))
+
+/**
+ * A `NAME=value` or `NAME+=value` to a COMMAND_LOOKUP name: for a literal entry, 'none' when the
+ * value expands only the variable's own value, SEARCH_VIA_HOME when it also expands `$HOME` or `~`,
+ * else SEARCH_UNREAD; for any other entry, SEARCH_UNREAD.
+ */
+function plainSearchValue(word: string): SearchValue | undefined {
+  const match = SEARCH_ASSIGN.exec(word)
+  const name = match?.[1]
+  const lookup = name === undefined ? undefined : LOOKUP_NAMES.find(({ whole }) => whole.test(name))
+  if (match === null || name === undefined || lookup === undefined) return undefined
+  if (!lookup.literal) return SEARCH_UNREAD
+  const entries = word.slice(match[0].length).replace(ownRead(name), '').split(':').map(searchEntry)
+  if (entries.includes(SEARCH_UNREAD)) return SEARCH_UNREAD
+  return entries.includes(SEARCH_VIA_HOME) ? SEARCH_VIA_HOME : 'none'
+}
+
+/** Whether the line, or a line around it, names HOME other than by a plain read, so may write it. */
+const mayWriteHome = (scope: Scope): boolean => mentions(scope.said.replace(READ_ONLY_REF, ' '), 'HOME')
+
+/** Resolves SEARCH_VIA_HOME: an unread value when HOME may be written, else no event. */
+const resolveHome = (
+  events: readonly EnvEvent[],
+  scope: Scope,
+): Exclude<EnvEvent, typeof SEARCH_VIA_HOME>[] =>
+  events.flatMap(event => (event !== SEARCH_VIA_HOME ? [event] : mayWriteHome(scope) ? [SEARCH_UNREAD] : []))
 
 const PROTOCOL_USES = [...PROTOCOL_ENV].map(nameUse)
 const namesProtocolEnv = (text: string): boolean => PROTOCOL_USES.some(use => use.test(text))
@@ -2655,9 +3110,12 @@ const namesProtocolEnv = (text: string): boolean => PROTOCOL_USES.some(use => us
 /**
  * The event of a plain `NAME=value` to a PROGRAM_ENV or PROTOCOL_ENV name: a program's literal
  * value, null when the value is unreadable, and for a protocol list EXT_LISTED when it lists `ext` or
- * no event at all. undefined when the word is no such assignment.
+ * no event at all, and for a COMMAND_LOOKUP name what plainSearchValue says. undefined when the word is
+ * no such assignment.
  */
 function plainProgramValue(word: string): EnvEvent | 'none' | undefined {
+  const search = plainSearchValue(word)
+  if (search !== undefined) return search
   const name = ASSIGNMENT.exec(word)?.[1]
   if (name === undefined || !word.startsWith(`${name}=`)) return undefined
   const protocol = PROTOCOL_ENV.has(name)
@@ -2718,6 +3176,50 @@ function printfHidesName(args: readonly string[]): boolean {
   return false
 }
 
+const DECLARE_BUILTINS = new Set(['declare', 'typeset', 'local'])
+// Attribute letters that leave each operand naming its own variable. Any other, `-n` above all,
+// may make an operand a nameref whose target is any program var (TP-2499).
+const PLAIN_DECLARE_OPTIONS = /^[-+][aAfFgilprtux]+$/
+
+/** Whether declare's words hide a variable name: an option outside the plain set, or an operand with a built name. */
+function declareHidesName(args: readonly string[]): boolean {
+  for (const [i, word] of args.entries()) {
+    const text = unmark(word)
+    if (text === '--') return args.slice(i + 1).some(hiddenName)
+    if (!/^[-+]./.test(text)) return args.slice(i).some(hiddenName)
+    if (word.includes(LIVE) || !PLAIN_DECLARE_OPTIONS.test(text)) return true
+  }
+  return false
+}
+
+// `${!A=x}` and `${!A:=x}` assign the variable A names, which may be any program var (TP-2499), where
+// the shell expands them: not inside single quotes. `${!A#=x}` strips a prefix and assigns nothing.
+const INDIRECT_ASSIGN = new RegExp(`${LIVE}\\$\\{!(?:${NAME}|\\d+|[@*#?$!-])(?:\\[[^\\]]*\\])?:?=`)
+
+/**
+ * Whether marked text the shell expands assigns a variable whose name it builds, or holds an
+ * assigning expansion of a program env var: `${!A:=x}` anywhere, or `${NAME:=x}` in a redirect,
+ * here-string or heredoc body, which the word rules never read.
+ */
+function expandedEvents(cmd: SimpleCommand): EnvEvent[] {
+  const indirect = [...cmd.marked, ...cmd.expanded].some(text => INDIRECT_ASSIGN.test(text))
+  const named = cmd.expanded.filter(liveExpandsProgramEnv).map(text => nameEvent(unmark(text), true))
+  const hidden: EnvEvent[] = indirect ? [NAME_HIDDEN] : []
+  return [...hidden, ...named]
+}
+
+/**
+ * The words `eval` joins and runs, read as the shells read them: bash skips one leading `--` and zsh
+ * `-` too. undefined when the first word left is an option or an expansion, so the guard cannot
+ * tell what eval runs (TP-2499).
+ */
+function evalOperands(words: readonly string[]): readonly string[] | undefined {
+  const first = unmark(words[0] ?? '')
+  const rest = first === '--' || first === '-' ? words.slice(1) : words
+  const head = rest[0] ?? ''
+  return head.includes(LIVE) || unmark(head).startsWith('-') ? undefined : rest
+}
+
 /** Whether a command, past the builtin at its head, takes a variable name the shell builds. */
 // The word a `<(...)` or `>(...)` redirection leaves: the shell passes a `/dev/fd` path, never a variable name.
 const isProcessSubstitution = (word: string): boolean => word === LIVE
@@ -2725,6 +3227,7 @@ const isProcessSubstitution = (word: string): boolean => word === LIVE
 function operandsHideName(name: string, written: readonly string[]): boolean {
   const args = written.filter(word => !isProcessSubstitution(word))
   if (NAME_OPERAND_BUILTINS.has(name)) return args.some(word => word.includes(LIVE))
+  if (DECLARE_BUILTINS.has(name)) return declareHidesName(args)
   if (ENV_DECL.has(name)) return args.some(hiddenName)
   return name === 'printf' && printfHidesName(args)
 }
@@ -2736,17 +3239,33 @@ function operandsHideName(name: string, written: readonly string[]): boolean {
  * family. Such a name may be any program var or GIT_ALLOW_PROTOCOL, so it fails closed.
  */
 function hidesVariableName(words: readonly string[]): boolean {
+  const at = commandHeadAt(words)
+  if (at === undefined) return false
+  const name = path.basename(unmark(words[at] as string))
+  return name === 'env' ? envHidesName(words, at + 1) : operandsHideName(name, words.slice(at + 1))
+}
+
+/** Where the command past assignments, prefix words and wrappers starts, if any word is left. */
+function commandHeadAt(words: readonly string[]): number | undefined {
   for (let at = 0; at < words.length;) {
     const head = words[at] as string
-    const name = path.basename(unmark(head))
-    const next = wrapperEnd(words, at, name)
+    const next = wrapperEnd(words, at, path.basename(unmark(head)))
     if (ASSIGNMENT.test(head)) at++
     else if (PREFIX_WORDS.has(head)) at = dropOptions(words, at + 1)
     else if (next !== undefined) at = next
-    else if (name === 'env') return envHidesName(words, at + 1)
-    else return operandsHideName(name, words.slice(at + 1))
+    else return at
   }
-  return false
+  return undefined
+}
+
+/**
+ * Whether a `hash` builtin is given a word the guard cannot read (CC-1236): bash's `hash -p <file> git`
+ * and zsh's `hash git=<file>` pick the program a later `git` runs without naming PATH.
+ */
+function hashesUnread(words: readonly string[]): boolean {
+  const at = commandHeadAt(words)
+  if (at === undefined || !COMMAND_LOOKUP_BUILTINS.has(unmark(words[at] as string))) return false
+  return words.slice(at + 1).some(word => word.includes(LIVE))
 }
 const ENV_DECL = new Set(['export', 'declare', 'typeset', 'local', 'readonly'])
 const ENV_UNSET = new Set(['-u', '--unset'])
@@ -2815,7 +3334,7 @@ function envEvent(word: string, role: WordRole): EnvEvent | undefined {
   const plain = role === 'assign' ? plainProgramValue(word) : undefined
   if (plain === 'none') return undefined
   if (plain !== undefined) return plain
-  return namesProgramEnv(text) ? null : undefined
+  return namesProgramEnv(text) ? nameEvent(text) : undefined
 }
 
 /** A word's text for the git scan, with a program-env assignment's value blanked so a `git` in it does not count. */
@@ -2877,9 +3396,11 @@ function envUse(cmd: SimpleCommand): EnvUse {
   const roles = wordRoles(cmd)
   const written = writtenEnvUse(cmd, roles)
   const unwrapped = unwrappedEnvUse(cmd, roles)
-  const hidden: EnvEvent[] = hidesVariableName(functionBody(cmd.marked)) ? [NAME_HIDDEN] : []
+  const body = functionBody(cmd.marked)
+  const hidden: EnvEvent[] = hidesVariableName(body) ? [NAME_HIDDEN] : []
+  const hashed: EnvEvent[] = hashesUnread(body) ? [SEARCH_UNREAD] : []
   return {
-    events: [...written.events, ...unwrapped.events, ...hidden],
+    events: [...written.events, ...unwrapped.events, ...hidden, ...hashed, ...expandedEvents(cmd)],
     scan: [...written.scan, ...unwrapped.scan],
   }
 }
@@ -2888,32 +3409,52 @@ function envUse(cmd: SimpleCommand): EnvUse {
  * Program env vars git runs (TP-636), closed as one conservative line rule. If a program env name
  * is used anywhere on a line that may reach git, by the same test the hidden-command budget uses
  * (CC-478), so a command word such as `${G}t` counts, a plain literal assignment's value is checked
- * as a nested script and any other use denies. Both the uses and the git test read the unwrapped
- * command too, so a wrapper or an `env -S` split hides neither.
+ * as text git runs through a shell, where any expansion denies (TP-2496), and any other use denies. Both the uses and the git test read the unwrapped
+ * command too, so a wrapper or an `env -S` split hides neither. A name the shell builds denies on
+ * any line, since no command after it is proven safe (TP-4231).
  */
 function checkProgramEnvLine(
   command: string,
   ctx: GuardContext,
   scope: Scope,
   depth: number,
-): string | typeof NAME_HIDDEN | undefined {
+): string | DeferredEnv | undefined {
   const uses = parseShell(command).map(envUse)
-  const events = uses.flatMap(use => use.events)
+  const events = resolveHome(
+    uses.flatMap(use => use.events),
+    scope,
+  )
   if (events.length === 0) return undefined
   if (events.includes(EXT_LISTED)) return REASONS.extProtocol
   const scan = uses.flatMap(use => use.scan).join(' ')
-  if (!mayReachGit(scan, ctx.env)) return undefined
+  // A nested script cannot show the git its outer line runs, so it is judged by that line (TP-2499).
+  const reaches = mayReachGit(scan, ctx.env) || (depth > 0 && lineMayReachGit(scope, ctx))
+  if (!reaches) return events.includes(NAME_HIDDEN) ? NAME_HIDDEN : undefined
   const inner: Scope = { ...scope, cwd: undefined, env: undefined }
   for (const event of events) {
     if (event === null) return REASONS.programEnv
     if (event === EXT_ON || event === EXT_LISTED) return REASONS.extProtocol
-    if (event === NAME_HIDDEN) continue
+    if (event === NAME_HIDDEN || event === SEARCH_UNREAD) continue
     if (typeof event === 'object') return TRUST_REASONS[event.trust]
-    const reason = checkAt(event, ctx, inner, depth + 1)
+    const reason = checkShellText(event, ctx, inner, depth)
     if (reason !== undefined) return reason
   }
-  return events.includes(NAME_HIDDEN) ? NAME_HIDDEN : undefined
+  return events.find((event): event is DeferredEnv => event === NAME_HIDDEN || event === SEARCH_UNREAD)
 }
+
+// Line-wide denies ranked after the per-command checks, so a more specific reason such as --no-verify wins.
+type DeferredEnv = typeof NAME_HIDDEN | typeof SEARCH_UNREAD
+const DEFERRED_REASONS: ReadonlyMap<DeferredEnv, string> = new Map<DeferredEnv, string>([
+  [NAME_HIDDEN, REASONS.programEnv],
+  [SEARCH_UNREAD, REASONS.searchPathEnv],
+])
+
+/**
+ * The hidden-name reason when it caused `reason`: a name the shell builds may export GH_CONFIG_DIR,
+ * so the renamed-gh rule then fires on every program after it, where the name is what to fix.
+ */
+const outranked = (reason: string, envReason: DeferredEnv | undefined): string | undefined =>
+  reason === REASONS.ghRenamed && envReason === NAME_HIDDEN ? DEFERRED_REASONS.get(envReason) : undefined
 
 /** An unreadable `${...}` hides what follows it, so it denies any line; an operator one only beside gh (CC-718). */
 function deniesExpansion(command: string): boolean {
@@ -2929,10 +3470,41 @@ function feeds(
   cmd: SimpleCommand,
   prev: { cmd: SimpleCommand; output: Feed } | undefined,
   scope: Scope,
+  line: LineFeeds,
 ): Pick<Scope, 'stdin' | 'fed'> {
-  if (cmd.before !== '|') return { stdin: scope.stdin, fed: ownFeed(cmd, undefined, scope.stdin) }
+  if (cmd.before !== '|')
+    return { stdin: scope.stdin, fed: ownFeed(cmd, undefined, inheritedFeed(cmd, scope, line)) }
   const pipe = pipeFeed(prev?.cmd, prev?.output ?? 'unknown', cmd)
   return { stdin: joinFeeds(scope.stdin, pipe), fed: ownFeed(cmd, pipe, scope.stdin) }
+}
+
+/** What the line holds that changes the stdin its nested commands inherit. */
+interface LineFeeds {
+  processSubstitution: boolean
+  /** The commands a substitution runs inside a command with a stdin of its own. */
+  fedSubstitutions: ReadonlySet<SimpleCommand>
+}
+
+const ownsStdin = (cmd: SimpleCommand): boolean =>
+  cmd.before === '|' || cmd.stdin !== undefined || cmd.stdinLive
+
+const lineFeeds = (cmds: readonly SimpleCommand[]): LineFeeds => ({
+  processSubstitution: cmds.some(cmd => cmd.marked.some(isProcessSubstitution)),
+  fedSubstitutions: new Set(
+    cmds.filter(ownsStdin).flatMap(cmd => cmd.substitutions.flatMap(sub => sub.commands)),
+  ),
+})
+
+/**
+ * The stdin a command with no pipe or heredoc of its own inherits. A process substitution's stdin
+ * is the output of the command that writes to it (`echo P > >(bash)`, CC-1416), and the splitter
+ * keeps no bounds for it, so on a line that holds one every nested command reads 'unknown'. A
+ * command substitution's is that of the command it sits in (`echo P | $(bash)`, CC-1412), which
+ * the splitter reads only after it, so a pipe, heredoc or redirect there makes it 'unknown' too.
+ */
+function inheritedFeed(cmd: SimpleCommand, scope: Scope, line: LineFeeds): Feed {
+  if (line.processSubstitution && cmd.nested) return 'unknown'
+  return line.fedSubstitutions.has(cmd) ? 'unknown' : scope.stdin
 }
 
 function checkAt(command: string, ctx: GuardContext, scope: Scope, depth: number): string | undefined {
@@ -2947,19 +3519,20 @@ function checkAt(command: string, ctx: GuardContext, scope: Scope, depth: number
   const cmds = parseShell(command)
   const indirect = indirectFeed(cmds, commandHead)
   if (!isNothing(indirect)) at = { ...at, stdin: joinFeeds(at.stdin, indirect) }
+  const line = lineFeeds(cmds)
   let prev: { cmd: SimpleCommand; output: Feed } | undefined
   for (const cmd of cmds) {
     at = settle(cmd, at)
-    const fed = feeds(cmd, prev, at)
+    const fed = feeds(cmd, prev, at, line)
     if (fed.fed !== at.fed || fed.stdin !== at.stdin) at = { ...at, ...fed }
     const reason = checkSimple(cmd, ctx, at, depth)
-    if (reason !== undefined) return reason
+    if (reason !== undefined) return outranked(reason, envReason) ?? reason
     prev = cmd.after === '|' ? { cmd, output: stageOutput(cmd, at.fed) } : undefined
     at = advance(cmd, ctx, at)
   }
   if (mixesParenAndGuarded(command)) return REASONS.parenMixed
   if (deniesExpansion(command)) return REASONS.operatorExpansion
-  return envReason === NAME_HIDDEN ? REASONS.programEnv : undefined
+  return envReason === undefined ? undefined : DEFERRED_REASONS.get(envReason)
 }
 
 export function checkCommand(command: string, ctx: GuardContext): string | undefined {
@@ -2983,8 +3556,23 @@ export function checkCommand(command: string, ctx: GuardContext): string | undef
     fedChecks: { left: MAX_FED_CHECKS },
     stdin: NOTHING,
     fed: NOTHING,
+    privileged: false,
   }
   return checkAt(command, ctx, scope, 0)
+}
+
+// The native realpath gives the on-disk case of what exists; the fold covers a leaf not made yet.
+const canonical = (file: string, platform: NodeJS.Platform): string => {
+  const real = realTarget(file, fs.realpathSync.native)
+  return platform === 'darwin' || platform === 'win32' ? real.toLowerCase() : real
+}
+
+/**
+ * Every launch file an agent's hooks depend on lives under the agents dir, so one rule on the real
+ * path covers them all, with no list of names (TP-4256 A5). Never matched on command text (CC-1643).
+ */
+export function isUnderAgentsDir(resolved: string, platform: NodeJS.Platform = process.platform): boolean {
+  return canonical(resolved, platform).startsWith(canonical(agentsDir(), platform) + path.sep)
 }
 
 const EDIT_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit'])
@@ -2998,7 +3586,9 @@ export function checkToolCall(toolName: string, toolInput: unknown, ctx: GuardCo
   const file = input.file_path ?? input.notebook_path
   if (typeof file !== 'string') return undefined
   const resolved = path.resolve(ctx.cwd, file)
-  return ctx.protectedPaths.some(p => resolved.includes(p)) ? REASONS.protectedPath : undefined
+  if (ctx.protectedPaths.some(p => resolved.includes(p))) return REASONS.protectedPath
+  if (isUnderAgentsDir(resolved)) return REASONS.protectedPath
+  return editsEnvFile(resolved, ctx.env) ? REASONS.ghHelperEnvFileEdit : undefined
 }
 
 export const termsFile = (env: NodeJS.ProcessEnv, home: string): string =>
@@ -3073,13 +3663,14 @@ const workerConfigPaths = (env: NodeJS.ProcessEnv): string[] => {
     : fragments
 }
 
-const LAUNCHER_KEY_FILES = ['launcher.key', 'launcher-keys']
+const OWNER_ONLY_FILES = ['launcher.key', 'launcher-keys', 'seat-policy.json']
 
-// The per-host hello secrets (CC-1063) are owner-provisioned only, so every role is denied, coordinators included.
-const launcherKeyPaths = (env: NodeJS.ProcessEnv): string[] => {
-  const fragments = LAUNCHER_KEY_FILES.map(file => `.agent-chat/${file}`)
+// The per-host hello secrets (CC-1063) and the seat spawn policy (CC-1580) are owner-provisioned
+// only, so every role is denied, coordinators included.
+const ownerOnlyPaths = (env: NodeJS.ProcessEnv): string[] => {
+  const fragments = OWNER_ONLY_FILES.map(file => `.agent-chat/${file}`)
   const relocated = env.AGENT_CHAT_HOME
-  return relocated ? [...fragments, ...LAUNCHER_KEY_FILES.map(file => path.join(relocated, file))] : fragments
+  return relocated ? [...fragments, ...OWNER_ONLY_FILES.map(file => path.join(relocated, file))] : fragments
 }
 
 export function guardContext(
@@ -3099,9 +3690,10 @@ export function guardContext(
       terms,
       'titan-egress/private-terms',
       '.agent-chat/git-hooks',
+      ghWriteKeysDir(),
       ...(hooksDir === undefined ? [] : [hooksDir]),
       ...workerConfigPaths(env),
-      ...launcherKeyPaths(env),
+      ...ownerOnlyPaths(env),
     ],
     readFile: readText,
     readAlias: aliasReader(env),

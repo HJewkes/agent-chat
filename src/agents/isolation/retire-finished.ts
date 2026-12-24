@@ -3,7 +3,8 @@ import type { AgentEventRow } from '../../broker/event-store.js'
 import { runGit, type GitRunner } from '../../git.js'
 import type { AgentIdentity, RetirePlanEntry, RetireResult } from '../../protocol.js'
 import { canonicalPath, isAtOrUnder } from '../spawn-cwd.js'
-import { heldBranches, memoizeOpenPr, openPrHold } from './open-pr-hold.js'
+import { homeRefusal, isHomeRepo } from './home-repo.js'
+import { familyPrHold, heldBranches, memoizeOpenPr, openPrHold, runBranches } from './open-pr-hold.js'
 import { originBranchHolding } from './origin-holds.js'
 import { allocatedWorktree, type ParkTarget } from './park.js'
 import { shepherdSkip, type ShepherdRun, type ShepherdSkipPort } from './shepherd-skip.js'
@@ -44,6 +45,8 @@ export interface FinishedRetirePort {
   current(agentId: string): AgentIdentity | undefined
   /** CC-408: liveness from the connected process, since a registry row can say `exited` while it runs. */
   presence(agent: AgentIdentity): NamePresence
+  /** CC-1138: why the caller may not retire this agent, keyed on its spawn row's parent id; undefined when it may. */
+  ownership?(agent: AgentIdentity): string | undefined
   /** CC-408: by id, so a stale row never resolves to the newest holder of its name. */
   retire(agentId: string): Promise<{ ok: boolean; reason?: string }>
   git?: GitRunner
@@ -115,7 +118,8 @@ async function planFinished(
     if (retires >= cap) break
     const reason = callers.has(agent.name)
       ? `${agent.name} is the caller itself, not an agent it spawned`
-      : await finishedBlocker(planPort, agent, roster, events, scope.stale === true)
+      : (port.ownership?.(agent) ??
+        (await finishedBlocker(planPort, agent, roster, events, scope.stale === true)))
     const base: Omit<RetirePlanEntry, 'action'> = { name: agent.name, ...duplicateOf(agent, roster) }
     const entry: RetirePlanEntry =
       reason === undefined ? { ...base, action: 'retire' } : { ...base, action: 'skip', reason }
@@ -130,12 +134,24 @@ const staleExit = (agent: AgentIdentity, nowMs: number): boolean =>
   agent.state === 'exited' && agent.exitedAt !== undefined && nowMs - agent.exitedAt >= STALE_AFTER_MS
 
 /** One Shepherd read for the whole plan, and one `gh` read per repo and branch, shared by the CC-904 and CC-1325 rules. */
-function memoizedSkip(skip: ShepherdSkipPort): ShepherdSkipPort {
+export function memoizedSkip(skip: ShepherdSkipPort): ShepherdSkipPort {
   let runs: Promise<ShepherdRun[]> | undefined
   return {
     // CC-1491: each read spawns `shepherd status`; one per candidate crashed its server on a large drain.
     activeRuns: () => (runs ??= skip.activeRuns()),
     hasOpenPr: memoizeOpenPr((root, b) => skip.hasOpenPr(root, b)),
+    ...(skip.openPrBranches === undefined ? {} : { openPrBranches: memoizeBranches(skip.openPrBranches) }),
+  }
+}
+
+function memoizeBranches(
+  read: (gitRoot: string) => Promise<string[]>,
+): (gitRoot: string) => Promise<string[]> {
+  const answers = new Map<string, Promise<string[]>>()
+  return root => {
+    let answer = answers.get(root)
+    if (answer === undefined) answers.set(root, (answer = read(root)))
+    return answer
   }
 }
 
@@ -166,12 +182,30 @@ async function finishedBlocker(
   if (byAdopter) return byAdopter
   const byShepherd = port.skip && (await shepherdSkip(port.skip, agent, target))
   if (byShepherd) return byShepherd
-  const byOpenPr =
-    port.skip && (await openPrHold(port.skip.hasOpenPr, heldBranches(agent, target, roster, events)))
+  const byOpenPr = port.skip && (await openPrBlocker(port.skip, agent, target, roster, events))
   if (byOpenPr) return byOpenPr
   if (target === undefined) return undefined
   return workBlocker(target, port.git).catch(
     (err: Error) => `could not read ${target.worktree}: ${err.message}`,
+  )
+}
+
+async function openPrBlocker(
+  skip: ShepherdSkipPort,
+  agent: AgentIdentity,
+  target: ParkTarget | undefined,
+  roster: readonly AgentIdentity[],
+  events: readonly AgentEventRow[],
+): Promise<string | undefined> {
+  const held = heldBranches(agent, target, roster, events)
+  const roots = held.map(h => h.gitRoot)
+  const runs = await skip.activeRuns().catch(() => [])
+  const viaRuns = roots
+    .slice(0, 1)
+    .flatMap(gitRoot => runBranches(runs, agent).map(branch => ({ gitRoot, branch })))
+  return (
+    (await openPrHold(skip.hasOpenPr, [...held, ...viaRuns])) ??
+    (await familyPrHold(skip.openPrBranches, agent, target, roster, events))
   )
 }
 
@@ -203,7 +237,10 @@ export function liveBlocker(agent: AgentIdentity, tracked: boolean): string | un
   return undefined
 }
 
-function connectedBlocker(port: FinishedRetirePort, agent: AgentIdentity): string | undefined {
+export function connectedBlocker(
+  port: Pick<FinishedRetirePort, 'presence'>,
+  agent: AgentIdentity,
+): string | undefined {
   return port.presence(agent) === 'self' ? `${agent.state}, but its process is still connected` : undefined
 }
 
@@ -237,6 +274,7 @@ export async function workBlocker(target: ParkTarget, git: GitRunner = runGit): 
 
 /** `-uall` so `status.showUntrackedFiles=no` cannot hide an untracked file. */
 async function uncommitted(tree: string, git: GitRunner): Promise<string | undefined> {
+  if (await isHomeRepo(tree, git)) return homeRefusal(tree)
   const status = await git(['status', '--porcelain', '-uall'], tree)
   if (status === null) return `could not read git status in ${tree}`
   return status === '' ? undefined : `uncommitted changes in ${tree}`
