@@ -20,6 +20,7 @@ import { undeliveredHandoffs, type StoredHandoff } from './handoffs.js'
 import { NOTICE_LIVE } from './notice-expiry.js'
 import { newMsgId } from './msg-id.js'
 import { SEAT_HOLD_MARK } from './seat-hold.js'
+import { OWNER_CONTACT_SQL } from './event-store.js'
 import type {
   AgentEventRow,
   AppendInput,
@@ -71,10 +72,15 @@ interface Row {
   meta: string | null
 }
 
+/** The session id a spawn row records; `events_spawn_session` indexes it, so the query must spell it the same. */
+const SPAWN_SESSION = `json_extract(meta, '$.session_id')`
+
 /**
  * CC-1463: `events_actor` serves `lastMessageFrom` and `lastStatusReport`, which run as an
  * agent spawns or exits. Through `events_kind` they walked back over every message row,
  * about 90 MB of reads each on a large log, when the sender had nothing since `since`.
+ * CC-601: `events_spawn_session` serves `agentIdsForSession`, which every register runs.
+ * Partial, so only spawn rows are indexed and every other kind's meta is never parsed.
  */
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS events (
@@ -93,6 +99,7 @@ CREATE INDEX IF NOT EXISTS events_msg_id ON events(msg_id);
 CREATE INDEX IF NOT EXISTS events_ref ON events(ref);
 CREATE INDEX IF NOT EXISTS events_kind ON events(kind, id);
 CREATE INDEX IF NOT EXISTS events_actor ON events(actor, kind, id);
+CREATE INDEX IF NOT EXISTS events_spawn_session ON events(${SPAWN_SESSION}) WHERE kind = 'agent_spawned';
 `
 
 /** Kinds that a recipient should see in their inbox. */
@@ -168,6 +175,13 @@ export type ReportKind = 'status' | 'verdict'
 /** Which return-contract report a message opens as, if any (CC-763). */
 export const reportKindOf = (text: string): ReportKind | undefined =>
   REPORT_OPENING.exec(text)?.[1]?.toLowerCase() as ReportKind | undefined
+
+/**
+ * CC-747: a report marker anywhere in a message, any case. Only `hasReportMarker`, which the exit
+ * notice calls, uses it: agents with no return contract write `TP-1 status: DONE.`, not a `Status:` line.
+ */
+const REPORT_MARKER =
+  /\b(status\s*:[\s*_`]*(done|done_with_concerns|blocked|needs_context)|verdict\s*:[\s*_`]*(merge|fix_first|wait|approve|changes|request_changes|revise|reject|blocked))(?![\w-])/i
 
 /** Whether a message opens as a return-contract report; the one test CC-266 and CC-321 share. */
 export const isReport = (text: string): boolean => reportKindOf(text) !== undefined
@@ -342,6 +356,7 @@ export class EventLog implements EventStore {
   /** CC-1459: the agent rows read so far, and the log's highest id when they were read. */
   private agentCache: { rows: AgentEventRow[]; throughId: number } = { rows: [], throughId: 0 }
   private bodyById: StatementSync | undefined
+  private spawnsForSession: StatementSync | undefined
   private strings = new Map<string, string>()
   /**
    * One getter for every deferred body, so those rows share V8 hidden classes: a closure per
@@ -349,13 +364,18 @@ export class EventLog implements EventStore {
    */
   private readonly deferredBody = deferredBodyOf(id => this.bodyOf(id))
 
-  constructor(dbPath?: string, options: { noticeTtlMs?: () => number } = {}) {
+  /**
+   * `durable: false` skips the fsync on each commit, for a test's throwaway log: at ~20 ms a
+   * flush on a loaded disk, a fixture's thousand commits outran the test timeout (CC-1743).
+   */
+  constructor(dbPath?: string, options: { noticeTtlMs?: () => number; durable?: boolean } = {}) {
     this.noticeTtlMs = options.noticeTtlMs ?? resolveNoticeTtlMs
     const file = dbPath ?? path.join(home(), 'events.db')
     fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 })
     // Another process's write lock (a CLI, or a broker losing the boot race) is waited out, not thrown.
     this.db = new DatabaseSync(file, { timeout: BUSY_TIMEOUT_MS })
     this.db.exec('PRAGMA journal_mode = WAL')
+    if (options.durable === false) this.db.exec('PRAGMA synchronous = OFF')
     // TP-801: file-backed temp sorts of the roster read wrote 34 GB in a day.
     this.db.exec('PRAGMA temp_store = MEMORY')
     this.db.exec(SCHEMA)
@@ -415,6 +435,20 @@ export class EventLog implements EventStore {
       )
       .all(name, limit) as unknown as Row[]
     return rows.map(toMessage)
+  }
+
+  /** CC-1486: which of `msgIds` an `inbox_shown` receipt for `name` already names (hook or supervisor drain). */
+  shownMsgIds(name: string, msgIds: string[], sinceTs: number): Set<string> {
+    const wanted = new Set(msgIds)
+    const shown = new Set<string>()
+    const rows = this.db
+      .prepare(`SELECT meta FROM events WHERE actor = ? AND kind = 'inbox_shown' AND ts >= ?`)
+      .all(name, sinceTs) as { meta: string | null }[]
+    for (const { meta } of rows) {
+      const ids = (JSON.parse(meta ?? '{}') as { msgIds?: string }).msgIds?.split(',') ?? []
+      for (const id of ids) if (wanted.has(id)) shown.add(id)
+    }
+    return shown
   }
 
   /**
@@ -538,6 +572,18 @@ export class EventLog implements EventStore {
     return this.lastStatusReport(from, to, since) !== undefined
   }
 
+  hasReportMarker(from: string, to: readonly string[], since: number): boolean {
+    if (this.hasStatusReport(from, to, since)) return true
+    if (to.length === 0) return false
+    const rows = this.db
+      .prepare(
+        `SELECT body FROM events
+         WHERE actor = ? AND kind = 'message' AND ts >= ? AND target IN (${to.map(() => '?').join(', ')})`,
+      )
+      .all(from, since, ...to) as unknown as { body: string | null }[]
+    return rows.some(r => REPORT_MARKER.test(r.body ?? ''))
+  }
+
   lastStatusReport(from: string, to: readonly string[], since: number): QueueItem | undefined {
     if (to.length === 0) return undefined
     const rows = this.db
@@ -597,12 +643,10 @@ export class EventLog implements EventStore {
     return { file: String(row.file ?? '<unknown>'), field: String(row.field ?? '<unknown>') }
   }
 
+  /** CC-1550: a human send with a wake source is a watchdog, Shepherd or console wake, not the owner's word. */
   humanContactSince(name: string, since: number): boolean {
     const row = this.db
-      .prepare(
-        `SELECT 1 FROM events WHERE target = ? AND ts >= ?
-         AND (kind IN ('answer', 'decided') OR (kind = 'message' AND actor = ?)) LIMIT 1`,
-      )
+      .prepare(`SELECT 1 FROM events WHERE target = ? AND ts >= ? AND ${OWNER_CONTACT_SQL} LIMIT 1`)
       .get(name, since, HUMAN)
     return row !== undefined
   }
@@ -1047,6 +1091,15 @@ export class EventLog implements EventStore {
       )
       .all(agentId, agentId) as unknown as Row[]
     return rows.map(toAgentEventRow)
+  }
+
+  agentIdsForSession(sessionId: string): string[] {
+    this.spawnsForSession ??= this.db.prepare(
+      `SELECT msg_id FROM events WHERE kind = 'agent_spawned' AND ${SPAWN_SESSION} = ?
+         AND msg_id IS NOT NULL ORDER BY id ASC`,
+    )
+    const rows = this.spawnsForSession.all(sessionId) as { msg_id: string }[]
+    return rows.map(row => row.msg_id)
   }
 
   history(limit: number): QueueItem[] {
