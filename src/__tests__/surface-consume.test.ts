@@ -4,9 +4,10 @@ import os from 'node:os'
 import path from 'node:path'
 import { itermIdentity, oscTitle, parseHex } from '@titan-design/agent-surface'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { writeLaunchFiles } from '../agents/launch-files.js'
+import { OFF_BROKER, writeLaunchFiles } from '../agents/launch-files.js'
 import { relaunchScriptPath } from '../agents/launcher.js'
 import type { LaunchPlan } from '../agents/types.js'
+import { startVerdictBroker } from './helpers/verdict-broker.js'
 
 /** TP-639: the launch surfaces come from @titan-design/agent-surface, wired here by the host's own options. */
 
@@ -15,14 +16,17 @@ const AGENT_ID = 'ag000001'
 
 let dir: string
 let fakeClaude: string
+let stopBroker: () => void
 
-beforeEach(() => {
+beforeEach(async () => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-chat-surface-consume-'))
+  stopBroker = await startVerdictBroker(dir)
   fakeClaude = path.join(dir, 'fake-claude.js')
   fs.writeFileSync(fakeClaude, "process.stdout.write('fake-claude-ran')\n")
 })
 
 afterEach(() => {
+  stopBroker()
   fs.rmSync(dir, { recursive: true, force: true })
 })
 
@@ -138,7 +142,7 @@ describe('a relaunch script stored before the swap', () => {
   it('is what a new launch writes too, so old and new scripts are interchangeable', () => {
     process.env.AGENT_CHAT_HOME = dir
     try {
-      writeLaunchFiles(plan(), {})
+      writeLaunchFiles(plan(), {}, undefined, OFF_BROKER)
       const written = fs.readFileSync(relaunchScriptPath(AGENT_ID), 'utf8')
 
       expect(written).toContain(`'run-agent' '${AGENT_ID}'`)

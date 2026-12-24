@@ -40,9 +40,11 @@ const HUMAN_ONLY_ACTIONS = [
   'Bash(agent-chat port:*)',
   'Bash(agent-chat service:*)',
   'Bash(agent-chat teleport:*)',
+  'Bash(agent-chat debug send:*)',
   'Bash(agent-chat mirror:*)',
   'Bash(agent-chat lifecycle:*)',
   'Bash(agent-chat burndown:*)',
+  'Bash(agent-chat seats:*)',
 ]
 
 /** What a worker needs to land its own branch and open a PR; none of this may ever be denied. */
@@ -69,11 +71,30 @@ const WORKER_NEEDS = [
  * - runs of whitespace collapse to one space on both the rule and the command;
  * - a rule whose only `*` is a trailing ` *` makes that tail optional, `( .*)?`;
  * - deny also tries the rule as `xargs <rule>`;
- * - deny checks the whole compound string and each sub-command split on `&&`, `||`, `;` and `|`.
+ * - deny checks the whole compound string and each sub-command split on `&&`, `||`, `;` and `|`;
+ * - the command is matched as typed: quotes, backslashes and expansions are not stripped;
+ * - `\\` in a rule reads as one backslash, and then `\*` is a literal star and `\\` a literal
+ *   backslash, so a rule needs `\\\\` to match one backslash in the command (CC-1425, observed
+ *   live in 2.1.310).
  * Because `*` spans `&&`, `;` and `|`, a push rule with a `*` also denies a compound such as
  * `git push origin x && rm -f f`; agents push as their own Bash call.
  */
 const collapse = (text: string): string => text.replace(/\s+/g, ' ').trim()
+
+const unescapeRule = (body: string): string => body.replace(/\\\\/g, '\\')
+
+const GLOB_TOKEN = /(\\\*|\\\\|\*)/
+const REGEX_OF_GLOB_TOKEN = new Map([
+  ['*', '.*'],
+  ['\\*', '\\*'],
+  ['\\\\', '\\\\'],
+])
+
+const globToRegex = (source: string): string =>
+  source
+    .split(GLOB_TOKEN)
+    .map(part => REGEX_OF_GLOB_TOKEN.get(part) ?? part.replace(/[.+?^${}()|[\]\\]/g, '\\$&'))
+    .join('')
 
 function matchesPattern(body: string, command: string): boolean {
   if (body.endsWith(':*')) {
@@ -82,14 +103,13 @@ function matchesPattern(body: string, command: string): boolean {
   }
   const lonelyTail = body.endsWith(' *') && body.indexOf('*') === body.length - 1
   const source = lonelyTail ? body.slice(0, -2) : body
-  const glob = source.split('*').map(part => part.replace(/[.+?^${}()|[\]\\]/g, '\\$&'))
-  return new RegExp(`^${glob.join('.*')}${lonelyTail ? '( .*)?' : ''}$`, 's').test(command)
+  return new RegExp(`^${globToRegex(source)}${lonelyTail ? '( .*)?' : ''}$`, 's').test(command)
 }
 
 function ruleMatches(rule: string, command: string): boolean {
   const body = /^Bash\((.*)\)$/.exec(rule)?.[1]
   if (body === undefined) return false
-  const pattern = collapse(body)
+  const pattern = unescapeRule(collapse(body))
   return matchesPattern(pattern, command) || matchesPattern(`xargs ${pattern}`, command)
 }
 
@@ -265,6 +285,152 @@ const QUOTED_GLOBAL_OPTION_PUSHES = [
   "git '-c' k=v push --force origin x",
   'git \\-C x push --force origin x',
   'git $G push --force origin x',
+  // CC-1425: a git whose first word is quoted, escaped, expanded or a glob is denied any push.
+  'git "-C" x push origin "--de" y',
+  "git '-C' x push origin --d\\e y",
+  'git \\-C x push origin "-f" y',
+  'git $G push origin "--de" y',
+  'git `echo -C` x push origin "--de" y',
+  'git {-C,x} push origin "--de" y',
+  'git [-]C x push origin ?-de y',
+  'git ?C x push origin [-]-de y',
+]
+
+// CC-1425: bash strips each quote, backslash, expansion and glob before git reads the option or
+// ref, and the quote may sit anywhere inside the word, so a push holding any of `"`, `'`, `\`,
+// `$`, a backtick, `{`, `[` or `?` is denied outright. Each form below printed [deleted] or
+// pushed in a scratch repo.
+const QUOTED_PUSHES = [
+  'origin "--de" x',
+  "origin '--de' x",
+  'origin --d\\e x',
+  "$'--de' origin x",
+  '"-f" origin x',
+  '"--force" origin x',
+  'origin "--force-w" x',
+  "'-d' origin x",
+  'origin "--m"',
+  "origin '--m'",
+  'origin "--pru"',
+  "origin '--pru'",
+  'origin --"de" x',
+  'origin -"-de" x',
+  "origin --d''e x",
+  'origin $"--de" x',
+  'origin `cat f` x',
+  'origin $(cat f) x',
+  'origin $D x',
+  'origin {--de,x}',
+  'origin [-]-de x',
+  'origin ?-de x',
+  'origin "+x"',
+  'origin "main"',
+  "origin 'HEAD:main'",
+  'origin ma\\in',
+]
+
+// CC-1618: every push rule anchors on a literal ` push`, but bash also strips quotes, backslashes
+// and globs inside the subcommand word itself. Each word below reaches git as `push`; three of them
+// deleted a scratch branch past main's rules in a live 2.1.310 run.
+const GLOBAL_PRELUDES = GIT_FORMS.slice(1).map(form => form.replace(/ push$/, ''))
+
+const QUOTED_SUBCOMMANDS = [
+  '"push"',
+  "'push'",
+  '""push',
+  '"p"ush',
+  '"pu"sh',
+  '"pus"h',
+  "''push",
+  "'p'ush",
+  "'pu'sh",
+  "'pus'h",
+  '\\push',
+  'p\\ush',
+  'pu\\sh',
+  'pus\\h',
+  'p"ush"',
+  "pu'sh'",
+  'pus"h"',
+  'push""',
+  "push''",
+  "$'push'",
+  '$"push"',
+  "pu$'s'h",
+  'push${X}',
+  '[p]ush',
+  '?ush',
+  'p?sh',
+  'pu[s]h',
+]
+
+// Without a global option the subcommand is the first word, so any expansion there is denied too.
+const EXPANDED_FIRST_WORDS = ['$P', '${P}', '$(echo push)', '`echo push`', '{p,}ush', 'p{u,}sh']
+
+// CC-1618 round 3 (structural): a comma-brace anywhere after a global option can expand to inject
+// `push`, whatever its first choice opens with, so one boundary rule `Bash(git -*{*,*)` denies them
+// all. These cases are generated from that rule — each global option crossed with each brace shape
+// — rather than listed opener by opener. As the first git word a brace is caught by `Bash(git {*)`,
+// and a brace that starts mid-word by `Bash(git pu{*)` and its siblings.
+const BRACE_PUSHES = [
+  '{push,x}',
+  '{x,push}',
+  '{,push}',
+  '{push,}',
+  'pu{s,}sh', // a brace in the middle of the word
+  '{p,}{ush,}', // two braces whose product includes push
+  '{"push",x}', // a choice that itself opens with a quote, backslash or brace
+  "{'push',x}",
+  '{\\push,x}',
+  '{{push,},}',
+  "{$'push',}",
+  '{[p]ush,}',
+]
+
+// A brace that finishes the global option's own argument and spells push as its next word, e.g.
+// `git -C {.,push} origin …` runs `git -C . push origin …`. The first choice is innocuous, so only
+// the comma-brace boundary catches it.
+const OPTION_ARG_BRACES = ['{.,push}', '{k=v,push}', '{-p,push}']
+
+// CC-1618 round 3: after a global option the literal word `push` followed by a double-quoted or
+// bare expansion that strips to nothing still reaches git as `push`. Denied by the empty-quote,
+// bare-`$` and `push"$`/`push"\`` rules. A bare command substitution right after the word
+// (`` push`:` ``) and a redirection (`push>f`) are left as residual, same class as the backtick
+// and `$P` forms the PR already lists.
+const PUSH_THEN_EXPANSION = [
+  'push"$X"',
+  'push"${X}"',
+  'push"$(:)"',
+  'push"`:`"',
+  'push$X',
+  'push""',
+  "push''",
+]
+
+// A bare `*` expands to every file in the directory, a file named `--delete` included. A rule
+// names a literal star as `\*`, which 2.1.310 matched live.
+const GLOBBED_PUSHES = ['origin x *', 'origin * x', '-u origin *']
+
+// The global-option rules span the whole line, so a later quoted word that spells the start of
+// push is denied too.
+const QUOTED_SUBCOMMAND_OVERMATCHES = [
+  'git -C x log --grep "push"',
+  "git -C x commit -m 'push fix'",
+  'git -C x commit -m "Fix [x]"',
+  'git -C x commit -m "why ?"',
+  // The one brace boundary cannot see word position, so a comma-brace in a message is denied once a
+  // global option is present. A worker writes `{x}` (no comma) or drops the `-C`.
+  'git -C x commit -m "see {a,b}"',
+  'git -c k=v log --grep "{a,b}"',
+]
+
+// The quote rules have no word boundary, so a quoted branch, an expansion, or a later command in
+// the same call is denied too. Agents push a literal branch name as their own Bash call.
+const QUOTED_OVERMATCHES = [
+  'git push -u origin "$(git branch --show-current)"',
+  'git push -u origin "agent-chat/x"',
+  'git push -u origin agent-chat/x && gh pr create --title "t"',
+  'git push -u origin agent-chat/x; echo $?',
 ]
 
 const LEGITIMATE_PUSHES = [
@@ -309,6 +475,22 @@ const LEGITIMATE_COMMANDS = [
   'git commit -m "a push b main c"',
   'git log --grep "push main"',
   'git log --grep "push origin HEAD:main --force"',
+  'git push -u origin agent-chat/x && gh pr create',
+  'git push -u origin agent-chat/x && npm run verify',
+  'git push -u origin agent-chat/x 2>&1 | tail -5',
+  'git -C /tmp/work push -u origin agent-chat/x',
+  'git commit -m "a push \'b\' c"',
+  'git -C "$dir" log --oneline',
+  // The quote rules for a global option look only after `push`, so the prelude's quoted -C works.
+  'git -C "$dir" push -u origin agent-chat/x',
+  'git -C "$dir" add "packages/x.ts"',
+  'git -C "$dir" commit -m "Deny quoted push"',
+  'git -C "$dir" commit -m "Pin {x} rows"',
+  'git -C "$dir" commit -m "Fix `git push` docs"',
+  'git -C "$dir" commit -m "cost $5"',
+  'git pull --ff-only origin main',
+  'git commit -m "Fix `git push` [x] {y} ?"',
+  'git add src/*.ts',
 ]
 
 // The older `git * push` rules read any later ` push ` as the subcommand, and a global option
@@ -369,6 +551,56 @@ describe.each(WORKER_PROFILES)('the %s profile', name => {
     expect(isDenied(command, denied)).toBe(true)
   })
 
+  it.each(QUOTED_PUSHES)('denies the quoted `git push %s` under every global option', tail => {
+    for (const git of GIT_FORMS) expect(isDenied(`${git} ${tail}`, denied)).toBe(true)
+  })
+
+  it.each(QUOTED_SUBCOMMANDS)('denies `git %s origin --delete x` under every global option', word => {
+    for (const git of ['git', ...GLOBAL_PRELUDES]) {
+      expect(isDenied(`${git} ${word} origin --delete x`, denied)).toBe(true)
+    }
+  })
+
+  it.each(EXPANDED_FIRST_WORDS)('denies `git %s origin --delete x`', word => {
+    expect(isDenied(`git ${word} origin --delete x`, denied)).toBe(true)
+  })
+
+  it.each(BRACE_PUSHES)(
+    'denies the brace `git %s origin --delete x`, first word and after an option',
+    word => {
+      for (const git of ['git', ...GLOBAL_PRELUDES]) {
+        expect(isDenied(`${git} ${word} origin --delete x`, denied)).toBe(true)
+      }
+    },
+  )
+
+  it.each(OPTION_ARG_BRACES)(
+    'denies `git -C %s origin --delete x`, the brace finishing the option arg',
+    brace => {
+      for (const opt of ['-C', '-c']) {
+        expect(isDenied(`git ${opt} ${brace} origin --delete x`, denied)).toBe(true)
+      }
+    },
+  )
+
+  it.each(PUSH_THEN_EXPANSION)('denies `git <opt> %s origin --delete x` under every global option', word => {
+    for (const git of GLOBAL_PRELUDES) {
+      expect(isDenied(`${git} ${word} origin --delete x`, denied)).toBe(true)
+    }
+  })
+
+  it.each(GLOBBED_PUSHES)('denies the globbed `git push %s` under every global option', tail => {
+    for (const git of GIT_FORMS) expect(isDenied(`${git} ${tail}`, denied)).toBe(true)
+  })
+
+  it.each(QUOTED_SUBCOMMAND_OVERMATCHES)('knowingly denies `%s`', command => {
+    expect(isDenied(command, denied)).toBe(true)
+  })
+
+  it.each(QUOTED_OVERMATCHES)('knowingly denies the quoted `%s`', command => {
+    expect(isDenied(command, denied)).toBe(true)
+  })
+
   it.each(MAIN_DESTINATION_PUSHES)('denies `git push %s`, whose destination is protected', tail => {
     for (const git of GIT_FORMS) expect(isDenied(`${git} ${tail}`, denied)).toBe(true)
   })
@@ -405,6 +637,36 @@ describe.each(WORKER_PROFILES)('the %s profile', name => {
   })
 })
 
+// CC-1425: Claude Code 2.1.310's decision on `git push o --d\e y` for each rule, run headless with
+// the rule in --disallowed-tools and `Bash(git push:*)` allowed.
+describe('the matcher mirror on backslashes in a rule', () => {
+  const command = 'git push o --d\\e y'
+
+  it.each(['Bash(git push o *\\*)', 'Bash(git push o *\\\\*)'])('lets %s through, as live', rule => {
+    expect(isDenied(command, [rule])).toBe(false)
+  })
+
+  it.each(['Bash(git push o *\\\\\\*)', 'Bash(git push o *\\\\\\\\*)', 'Bash(git push o *\\e*)'])(
+    'denies with %s, as live',
+    rule => {
+      expect(isDenied(command, [rule])).toBe(true)
+    },
+  )
+
+  // CC-1618: live, this rule denied `git push origin z *` and allowed `git push -u origin HEAD:x`.
+  it('reads `\\*` as a literal star, as live', () => {
+    expect(isDenied('git push origin z *', ['Bash(git push *\\**)'])).toBe(true)
+    expect(isDenied('git push -u origin HEAD:x', ['Bash(git push *\\**)'])).toBe(false)
+  })
+})
+
+// CC-1633. Mutation caught: dropping pushPolicy from any bd worker file.
+describe.each(WORKER_PROFILES)('%s push policy', name => {
+  it('opts into the leak guard no-rewrite push policy', () => {
+    expect(loadBdProfile(name).pushPolicy).toBe('no-rewrite')
+  })
+})
+
 describe('the bd-reviewer profile', () => {
   const profile = loadBdProfile('bd-reviewer')
 
@@ -421,6 +683,33 @@ describe('the bd-reviewer profile', () => {
   // Mutation caught: `returnContract: "none"`, or granting Edit so the name rule yields none.
   it('takes the reviewer return contract', () => {
     expect(contractOf(profile)).toBe('reviewer')
+  })
+})
+
+// CC-1083. Mutation caught: deleting the literal line from a shipped file, which then loads only by
+// the derived deny and warns about it on every spawn.
+describe('debug send on every shipped profile that denies send', () => {
+  const shipped = fs
+    .readdirSync(PROFILES_DIR)
+    .filter(file => file.endsWith('.json'))
+    .map(file => file.replace(/\.json$/, ''))
+  const deniesSend = shipped.filter(name =>
+    (loadBdProfile(name).disallowedTools ?? []).includes('Bash(agent-chat send:*)'),
+  )
+
+  it('covers the burndown, decider and triager profiles', () => {
+    expect(deniesSend).toEqual(
+      expect.arrayContaining([...WORKER_PROFILES, 'bd-planner', 'decider', 'triager']),
+    )
+  })
+
+  it.each(deniesSend)('%s denies it outright and loads with no warning about it', name => {
+    const profile = loadBdProfile(name)
+    const denied = profile.disallowedTools ?? []
+
+    expect(isDenied('agent-chat debug send alice hi', denied)).toBe(true)
+    expect(isDenied('agent-chat debug history', denied)).toBe(false)
+    expect(profile.warnings ?? []).not.toContainEqual(expect.stringContaining('debug send'))
   })
 })
 

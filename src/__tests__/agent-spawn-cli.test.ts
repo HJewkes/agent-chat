@@ -68,6 +68,9 @@ describe('agentSpawn', () => {
     })
     for (const key of ['briefing', 'configDir', 'task', 'workRole', 'surface', 'spawnedAs', 'host'])
       expect(sent[0]).not.toHaveProperty(key)
+    for (const key of ['account', 'slice', 'routeOverride', 'worktree'])
+      expect(sent[0]).not.toHaveProperty(key)
+    expect(sent[0]).toMatchObject({ cwd: process.cwd() })
     expect(sent[0]).not.toHaveProperty('remoteControl')
     expect(sent[0]).not.toHaveProperty('spawnerConfigDir')
   })
@@ -100,6 +103,18 @@ describe('agentSpawn', () => {
     })
   })
 
+  it('sends account, slice and route override under their own names', async () => {
+    await run({ account: 'least-used', slice: 'b', routeOverride: 'why' })
+
+    expect(sent[0]).toMatchObject({ account: 'least-used', slice: 'b', routeOverride: 'why' })
+  })
+
+  it('sends an adopted worktree as both the worktree and the cwd', async () => {
+    await run({ worktree: '/trees/x' })
+
+    expect(sent[0]).toMatchObject({ worktree: '/trees/x', cwd: '/trees/x' })
+  })
+
   it('forwards the shell CLAUDE_CONFIG_DIR as spawnerConfigDir', async () => {
     vi.stubEnv('CLAUDE_CONFIG_DIR', '/shell-cfg')
     await run()
@@ -127,6 +142,14 @@ describe('agentSpawn', () => {
 
     expect(logs).toEqual(['w1', 'w2', 'Spawned planner (a1) on box.'])
     expect(code).toBe(0)
+  })
+
+  it('prints the picked account between the warnings and the spawn line', async () => {
+    reply = { ...reply, warnings: ['w1'], account: 'beta' }
+
+    await run()
+
+    expect(logs).toEqual(['w1', 'account: beta', 'Spawned planner (a1).'])
   })
 
   it('prints the refusal with its code and retryable flag, then exits 1', async () => {

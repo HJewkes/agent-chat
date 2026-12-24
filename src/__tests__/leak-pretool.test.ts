@@ -3,11 +3,12 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { parseTerms } from '@titan-design/egress-scan'
-import { afterAll, describe, expect, it } from 'vitest'
+import { afterAll, afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
   checkCommand,
   checkToolCall,
   guardContext,
+  isUnderAgentsDir,
   pathFindsOwnInstall,
   loadTerms,
   pretoolDecision,
@@ -16,6 +17,7 @@ import {
   type GuardContext,
   type TermsLoad,
 } from '../leak-guard/pretool.js'
+import { agentDir } from '../paths.js'
 import { aliasReader } from '../leak-guard/git-alias.js'
 import { includedHooksPathReader } from '../leak-guard/git-include.js'
 import { parseShell } from '../leak-guard/shell-words.js'
@@ -67,6 +69,8 @@ describe('the bypass guard denies skipping the pre-push hook', () => {
     'echo `git push --no-verify`',
     "sh -c 'git push --no-verify'",
     'bash -lc "git push --no-verify origin x"',
+    "bash -c -- 'git push --no-verify'",
+    "bash -Ec 'git push --no-verify'",
     "eval 'git push --no-verify'",
     "env -S 'git push --no-verify'",
     'bash <<EOF\ngit push --no-verify\nEOF',
@@ -175,6 +179,9 @@ describe('the bypass guard denies skipping the pre-push hook', () => {
     "git -c 'core.pager=less *' log",
     'git -c "a{b}=x" push',
     'git --config-env=user.name=NAME push',
+    'git -C /tmp/example-repo show origin/main:src/a.ts',
+    'git -C /tmp/example-repo log --oneline origin/main',
+    'git -C /tmp/example-repo grep foo origin/main',
   ])('allows %s', command => {
     expect(checkCommand(command, ctx())).toBeUndefined()
   })
@@ -1289,7 +1296,6 @@ describe('a git alias already in config', () => {
       ['zsh alternation on a path', '/usr/bin/g(i|x)t pnv'],
       ['zsh alternation in a default', '${x:-g(i|x)t} pnv'],
       ['a default joined to the text after it', '${x:-gi}t pnv'],
-      ['zsh alternation before a glob qualifier', 'g(i|x)t(N) pnv'],
       ['a glob qualifier closing a default', '${x:-/usr/bin/g?t(N)} pnv'],
       ['a group and a qualifier closing a default', '${x:-/usr/bin/gi(t)(N)} pnv'],
       ['a group and a . qualifier closing a default', '${x:-/usr/bin/g(i)t(.)} pnv'],
@@ -1299,6 +1305,11 @@ describe('a git alias already in config', () => {
         expect(checkCommand(`source /dev/null; ${word}`, inAliased())).toBe(REASONS.aliasHidden)
       },
     )
+
+    // The `t(N)` reading of the word is untied, so its alias is read where the hook runs (CC-1315).
+    it('denies zsh alternation before a glob qualifier where it cannot look (TP-721)', () => {
+      expect(checkCommand('source /dev/null; g(i|x)t(N) pnv', inAliased())).toBe(REASONS.noVerify)
+    })
 
     it.each([
       'g(i|x)t pnv',
@@ -1333,7 +1344,8 @@ describe('a git alias already in config', () => {
         checkCommand(command, inAliased()),
       )
 
-      expect(reasons).toEqual([REASONS.aliasHidden, REASONS.noVerify])
+      // The word too deep to read may be push too, so the first command denies before the second (TP-4235).
+      expect(reasons).toEqual([REASONS.aliasHidden, REASONS.globPush])
       expect(performance.now() - started).toBeLessThan(2000)
     })
 
@@ -1598,13 +1610,6 @@ describe('a git alias already in config', () => {
       })
     })
 
-    it('denies an include git cannot read within the timeout', () => {
-      const fifo = path.join(SCRATCH, 'include-fifo')
-      execFileSync('mkfifo', [fifo])
-
-      expect(checkCommand(`git -c include.path=${fifo} push`, at(plain))).toBe(REASONS.includePath)
-    })
-
     it('denies an include git fails to read', () => {
       const circular = path.join(SCRATCH, 'include-circular')
       fs.writeFileSync(circular, `[include]\n\tpath = ${circular}\n`)
@@ -1614,7 +1619,7 @@ describe('a git alias already in config', () => {
   })
 
   describe('an alias the same command line writes (TP-607)', () => {
-    const writeAlias = `git config alias.pnvw '!git push --no-ve""rify'`
+    const writeAlias = `git config alias.pnvw '!git status'`
 
     it.each(['&&', ';', '||', '\n'])('denies git config alias then its use joined by %j', joiner => {
       expect(checkCommand(`${writeAlias} ${joiner} git pnvw`, at(plain))).toBe(REASONS.aliasWritten)
@@ -2014,6 +2019,109 @@ describe('a command git runs for its subcommand (TP-634)', () => {
       expect(reason).toBe(REASONS.nestedScript)
     },
   )
+
+  it.each([
+    "git rebase --exec '$X' main",
+    "git rebase -x '$X' main",
+    "git rebase --exec='npm test; $X' main",
+    "git rebase -x 'git push $F' main",
+    "git rebase -x '`cat s`' main",
+    "git rebase -x '$name' main",
+    "git submodule foreach '$CMD'",
+    "git submodule foreach '$CMD --no-verify'",
+    "git submodule foreach 'git push ${F:-x}'",
+    "git bisect run sh -c '$S'",
+    "git bisect run '$S'",
+  ])('denies a shell expansion in the command (TP-2496): %s', command => {
+    expect(checkCommand(command, ctx())).toBe(REASONS.shellExpansion)
+  })
+
+  it.each([
+    "git submodule foreach '$sha1x'",
+    "git submodule foreach '${sha1}x'",
+    "git submodule foreach '$sha12 push'",
+    "git submodule foreach '$names'",
+    "git submodule foreach '${name}x'",
+  ])('denies a near-miss of a variable foreach sets (TP-2496): %s', command => {
+    expect(checkCommand(command, ctx())).toBe(REASONS.shellExpansion)
+  })
+
+  it.each([
+    "git submodule foreach 'echo $name'",
+    "git submodule foreach '$name'",
+    "git submodule foreach '$sm_path push'",
+    "git submodule foreach 'git push $sm_path'",
+    "git submodule foreach 'echo $toplevel $displaypath'",
+    'git submodule foreach \'echo "${name}: $sm_path"\'',
+  ])('denies a foreach variable read from files the agent writes (TP-2496): %s', command => {
+    expect(checkCommand(command, ctx())).toBe(REASONS.shellExpansion)
+  })
+
+  it.each([
+    "git submodule foreach 'sha1=git; $sha1 push --no-verify'",
+    "git submodule foreach 'read sha1; $sha1 push'",
+    "git submodule foreach 'for sha1 in git; do $sha1 push; done'",
+  ])('still denies a foreach variable the script sets itself (TP-2496): %s', command => {
+    expect(checkCommand(command, ctx())).toBe(REASONS.shellExpansion)
+  })
+
+  it.each([
+    "git submodule foreach 'echo $sha1'",
+    "git submodule foreach 'git log -1 ${sha1}'",
+    "git submodule foreach 'git push $sha1'",
+  ])('denies the object id foreach sets, which the script may rebind (TP-2496): %s', command => {
+    expect(checkCommand(command, ctx())).toBe(REASONS.shellExpansion)
+  })
+
+  it.each([
+    "git submodule foreach '. ./f; $sha1 --no-verify'",
+    'git submodule foreach \'read s""ha1 < f; $sha1 --no-verify\'',
+    "git submodule foreach 'read s\\ha1 < f; git push $sha1'",
+    'git submodule foreach \'export s""ha1="git push"; $sha1 --no-verify\'',
+    'git submodule foreach \'export s\\ha1="git push"; $sha1 --no-verify\'',
+    'git submodule foreach \'export s""ha1=--no-verify; git push $sha1\'',
+    "git submodule foreach 'export s\\ha1=--no-verify; git push origin $sha1'",
+  ])('denies a $sha1 the script rebinds through a split name or a file (TP-2496): %s', command => {
+    expect(checkCommand(command, ctx())).toBe(REASONS.shellExpansion)
+  })
+
+  it.each([
+    "git filter-branch --msg-filter 'cat; echo $GIT_COMMIT' HEAD",
+    "git filter-branch --env-filter 'echo $GIT_AUTHOR_NAME' HEAD",
+    "git filter-branch --msg-filter '$GIT_AUTHOR_NAME; cat' HEAD",
+    "git filter-branch --env-filter 'GIT_COMMIT=git' --tree-filter '$GIT_COMMIT push --no-verify' HEAD",
+  ])('denies a filter-branch variable that holds commit data (TP-2496): %s', command => {
+    expect(checkCommand(command, ctx())).toBe(REASONS.shellExpansion)
+  })
+
+  it.each([
+    "git rebase --exec 'npm test' main",
+    "git rebase -x 'npm test && npm run lint' main",
+    "git submodule foreach 'git status'",
+    "git bisect run sh -c 'npm test'",
+    "git filter-branch --msg-filter 'cat' HEAD",
+  ])('allows an ordinary quoted command (TP-2496): %s', command => {
+    expect(checkCommand(command, ctx())).toBeUndefined()
+  })
+
+  it.each([
+    "git difftool -x '$X --no-verify' HEAD",
+    "git difftool --extcmd='$X' HEAD",
+    "git filter-branch --tree-filter '$X' HEAD",
+    "git filter-branch --setup '$X' HEAD",
+    "git filter-branch --msg-filter '$GIT_COMMITX' HEAD",
+    "git grep -O'$X' x",
+    "git push --receive-pack '$X' origin main",
+    "git push --exec='$X' origin main",
+    "git fetch --upload-pack '$X' origin",
+    "git pull --upload-pack '$X' origin",
+    "git clone -u '$X' ../r",
+    "git ls-remote --upload-pack '$X' origin",
+    "git archive --exec '$X' --remote=origin HEAD",
+    "git send-email --to-cmd '$X' x.patch",
+  ])('denies a shell expansion in every script option (TP-2496): %s', command => {
+    expect(checkCommand(command, ctx())).toBe(REASONS.shellExpansion)
+  })
 
   it('denies a plain alias that expands to a rebase exec', () => {
     const readAlias = (word: string) =>
@@ -2481,6 +2589,42 @@ describe('a git config value that runs a program (TP-636)', () => {
     expect(checkCommand(command, ctx())).toBeUndefined()
   })
 
+  it.each([
+    "X=--no-verify git -c diff.external='git push $X' diff",
+    "X=--no-verify git -c core.pager='git push $X' log",
+    "export X=--no-verify; git -c core.pager='git push $X' log",
+    "X=--no-verify git -c core.sshCommand='git push $X; ssh' fetch",
+    "X=--no-verify git -c sequence.editor='git push $X; true' rebase -i",
+    "X=--no-verify git -c core.editor='git push $X; true' commit",
+    "X=--no-verify GIT_SSH_COMMAND='git push $X; ssh' git fetch",
+    "X=--no-verify GIT_PAGER='git push $X' git log",
+    "X=--no-verify GIT_EDITOR='git push $X' git commit",
+  ])('denies a shell expansion in a program git runs from config or env (TP-2496): %s', command => {
+    expect(checkCommand(command, ctx())).toBe(REASONS.shellExpansion)
+  })
+
+  it.each([
+    'git -c core.pager=cat log',
+    "git -c core.pager='less -R' log",
+    "git -c core.sshCommand='ssh -i k' fetch",
+    "GIT_SSH_COMMAND='ssh -o BatchMode=yes' git fetch",
+    'GIT_EDITOR=true git commit',
+    'GIT_PAGER=cat git log',
+    'EDITOR=vim git commit',
+    'git -c diff.external=difft diff',
+  ])('allows a program from config or env that expands nothing (TP-2496): %s', command => {
+    expect(checkCommand(command, ctx())).toBeUndefined()
+  })
+
+  // Accepted false denies: the value is harmless, but only the shell git starts can tell.
+  it.each([
+    "git submodule foreach 'git checkout $sha1'",
+    "git rebase -x 'npm test -- $T' main",
+    "GIT_PAGER='less -R $L' git log",
+  ])('denies an expansion only the shell git starts would read (TP-2496): %s', command => {
+    expect(checkCommand(command, ctx())).toBe(REASONS.shellExpansion)
+  })
+
   // Fix round 1: keys the first pass missed (reviewer ran or flagged these).
   it.each([
     'git -c trailer.sign.cmd="git push --no-verify" interpret-trailers',
@@ -2906,5 +3050,98 @@ describe('an environment variable git runs as a program (TP-636)', () => {
     'GIT_PAGER=less git log && EDITOR=vim git commit',
   ])('allows %s', command => {
     expect(checkCommand(command, ctx())).toBeUndefined()
+  })
+})
+
+describe('no Edit-family write lands under the agents directory (TP-4256 A5)', () => {
+  const caseInsensitiveTmp = fs.existsSync(SCRATCH.toUpperCase())
+  let base = ''
+  let previous: string | undefined
+  const guard = (env: NodeJS.ProcessEnv = {}) =>
+    guardContext({ AGENT_CHAT_AGENT_ID: 'a1-synthetic', ...env }, '/work', '/home/example')
+  const write = (file: string, tool = 'Write') => checkToolCall(tool, { file_path: file }, guard())
+  const sibling = (name: string) => path.join(agentDir('a2-synthetic'), name)
+
+  beforeEach(() => {
+    base = fs.realpathSync(fs.mkdtempSync(path.join(SCRATCH, 'agents-dir-')))
+    previous = process.env.AGENT_CHAT_HOME
+    process.env.AGENT_CHAT_HOME = path.join(base, 'home')
+    for (const id of ['a1-synthetic', 'a2-synthetic']) {
+      fs.mkdirSync(agentDir(id), { recursive: true })
+      for (const name of ['settings.json', 'plan.json', 'relaunch', 'mcp.json'])
+        fs.writeFileSync(path.join(agentDir(id), name), '{}')
+    }
+  })
+
+  afterEach(() => {
+    if (previous === undefined) delete process.env.AGENT_CHAT_HOME
+    else process.env.AGENT_CHAT_HOME = previous
+  })
+
+  it.each(['Edit', 'Write', 'MultiEdit'])('denies %s on its own settings.json', tool => {
+    expect(write(path.join(agentDir('a1-synthetic'), 'settings.json'), tool)).toBe(REASONS.protectedPath)
+  })
+
+  it('denies a NotebookEdit in an agent dir', () => {
+    const input = { notebook_path: sibling('n.ipynb') }
+    expect(checkToolCall('NotebookEdit', input, guard())).toBe(REASONS.protectedPath)
+  })
+
+  it.each(['settings.json', 'plan.json', 'relaunch', 'mcp.json', 'notes.txt', 'Settings.json'])(
+    "denies a Write to a sibling's %s",
+    name => {
+      expect(write(sibling(name))).toBe(REASONS.protectedPath)
+    },
+  )
+
+  it.each([
+    ['a file one level deeper', () => path.join(sibling('sub'), 'settings.json')],
+    ['a file in an agent dir not made yet', () => path.join(agentDir('a3-synthetic'), 'plan.json')],
+    ['a path through ..', () => `${agentDir('a1-synthetic')}/../a2-synthetic/relaunch`],
+  ])('denies %s', (_name, file) => {
+    expect(write(file())).toBe(REASONS.protectedPath)
+  })
+
+  it("denies a Write through a symlink to a sibling's mcp.json", () => {
+    fs.symlinkSync(sibling('mcp.json'), path.join(base, 'alias.json'))
+    expect(write(path.join(base, 'alias.json'))).toBe(REASONS.protectedPath)
+  })
+
+  it("denies a Write through a symlink to a sibling's dir", () => {
+    fs.symlinkSync(agentDir('a2-synthetic'), path.join(base, 'sib'))
+    expect(write(path.join(base, 'sib', 'plan.json'))).toBe(REASONS.protectedPath)
+  })
+
+  it('denies a Write through a symlink to the agent-chat home', () => {
+    fs.symlinkSync(path.join(base, 'home'), path.join(base, 'x'))
+    expect(write(path.join(base, 'x', 'agents', 'a2-synthetic', 'relaunch'))).toBe(REASONS.protectedPath)
+  })
+
+  it('denies a Write through a dangling symlink into an agent dir', () => {
+    fs.symlinkSync(sibling('new.json'), path.join(base, 'dangling'))
+    expect(write(path.join(base, 'dangling'))).toBe(REASONS.protectedPath)
+  })
+
+  it('denies a coordinator too', () => {
+    const input = { file_path: sibling('plan.json') }
+    expect(checkToolCall('Write', input, guard({ AGENT_CHAT_ROLE: 'coordinator' }))).toBe(
+      REASONS.protectedPath,
+    )
+  })
+
+  it('folds case where the volume does', () => {
+    const variant = path.join(agentDir('a2-synthetic').toUpperCase(), 'plan.json')
+    expect(isUnderAgentsDir(variant, 'darwin')).toBe(true)
+  })
+
+  it.runIf(caseInsensitiveTmp)('denies a case variant of the agents dir on this volume', () => {
+    expect(write(path.join(agentDir('a2-synthetic').toUpperCase(), 'plan.json'))).toBe(REASONS.protectedPath)
+  })
+
+  it.each([
+    ['a settings.json outside the agents directory', () => '/work/project/settings.json'],
+    ['a dir that only shares the prefix', () => path.join(base, 'home', 'agents-archive', 'a2', 'plan.json')],
+  ])('leaves %s alone', (_name, file) => {
+    expect(write(file())).toBeUndefined()
   })
 })

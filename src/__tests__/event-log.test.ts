@@ -618,3 +618,67 @@ describe('long agent-row bodies read on demand (CC-1463)', () => {
     expect(agents.roster()[0]!.state).toBe('spawning')
   })
 })
+
+describe('report predicates (CC-747)', () => {
+  const send = (log: EventLog, body: string): void => {
+    log.append({ kind: 'message', actor: 'worker', target: 'boss', body })
+  }
+
+  it('does not count an interim mid-line marker as a report for the reported frame', () => {
+    const log = freshLog()
+    send(log, 'Task 1 status: DONE, starting task 2')
+
+    expect(log.hasStatusReport('worker', ['boss'], 0)).toBe(false)
+    expect(log.hasReportMarker('worker', ['boss'], 0)).toBe(true)
+  })
+
+  it('counts a message that opens with Status: under both predicates', () => {
+    const log = freshLog()
+    send(log, 'Status: DONE')
+
+    expect(log.hasStatusReport('worker', ['boss'], 0)).toBe(true)
+    expect(log.hasReportMarker('worker', ['boss'], 0)).toBe(true)
+  })
+
+  it('counts neither predicate for a message with no marker', () => {
+    const log = freshLog()
+    send(log, 'working on the status of it')
+
+    expect(log.hasStatusReport('worker', ['boss'], 0)).toBe(false)
+    expect(log.hasReportMarker('worker', ['boss'], 0)).toBe(false)
+  })
+})
+
+describe('commit durability (CC-1743)', () => {
+  const FULL = 2
+  const OFF = 0
+  const syncMode = (log: EventLog): number =>
+    (log.ledgerHandle().prepare('PRAGMA synchronous').get() as { synchronous: number }).synchronous
+
+  function fileForLog(): string {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-chat-log-'))
+    dirs.push(dir)
+    return path.join(dir, 'events.db')
+  }
+
+  it('flushes every commit to disk by default', () => {
+    const log = new EventLog(fileForLog())
+
+    expect(syncMode(log)).toBe(FULL)
+    log.close()
+  })
+
+  it('skips the flush for a non-durable log, whose rows a reopen still reads', () => {
+    const file = fileForLog()
+    const log = new EventLog(file, { durable: false })
+    const msgId = ask(log, 'scout', 'still here?')
+    expect(syncMode(log)).toBe(OFF)
+    log.close()
+
+    const reopened = new EventLog(file)
+
+    expect(syncMode(reopened)).toBe(FULL)
+    expect(reopened.rowIdOf(msgId)).toBeDefined()
+    reopened.close()
+  })
+})

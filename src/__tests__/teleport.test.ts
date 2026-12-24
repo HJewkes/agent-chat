@@ -24,6 +24,7 @@ import { staleGuardOutput } from '../cli/verbs/stale-session-guard.js'
 import { logPath, profilesDir } from '../paths.js'
 import type { LaunchPlan } from '../agents/types.js'
 import type { MachineLimits, MemoryReading } from '../agents/machine-guard.js'
+import { CLEAR_HEADROOM, SPAWN_HEADROOM_LIMITS } from './helpers/headroom.js'
 import type { ArgvReader } from '../broker/host-channels.js'
 import type { JournalEntry } from '../agents/seats/journal-line.js'
 import type { SeatTeleportDeps } from '../agents/seats/teleport-state.js'
@@ -756,6 +757,36 @@ describe('the descendant', () => {
     expect(JSON.parse(env.AGENT_CHAT_SUBSCRIPTIONS ?? 'null')).toEqual(subscriptions)
   })
 
+  // CC-1611: seats kept the pre-CC-1500 spawn-time opt-in by teleporting it forward, generation after generation.
+  // Mutation caught: carrying `spawnedBy` subscriptions across a teleport again.
+  it('does not carry a spawned-agents subscription, so the successor is not pushed its workers’ attaches', async () => {
+    const agentId = await spawnAgent()
+    const legacy = {
+      selector: { spawnedBy: 'self' as const },
+      kinds: ['agent_attached' as const, 'agent_exited' as const],
+    }
+    const tagged = { selector: { tag: 'cc-20' }, kinds: ['registered' as const] }
+
+    const result = await supervisor.teleport({
+      subject: subject(agentId, { subscriptions: [legacy, tagged] }),
+      handoff: 'h',
+    })
+    await vi.advanceTimersByTimeAsync(0)
+    const carried = JSON.parse(planFor(result.agentId as string).env.AGENT_CHAT_SUBSCRIPTIONS ?? '[]')
+    const successor = fakeConn()
+    core.registry.register(successor, {
+      name: 'seat',
+      workingOn: 'w',
+      cwd: workspace(),
+      pid: 1,
+      subscriptions: carried,
+    })
+    core.registry.recordSpawn(successor, 'worker')
+
+    expect(carried).toEqual([tagged])
+    expect(core.registry.subscribersFor({ kind: 'agent_attached', subject: 'worker' })).toEqual([])
+  })
+
   /**
    * The whole payoff: the plan and the MCP config are rebuilt now, so the
    * descendant's MCP subprocess execs the CURRENT cli entry and reads the
@@ -1064,12 +1095,22 @@ describe('a successor that does not start (CC-402)', () => {
     launcherUp = false
     itermDownFor = 0
     memory = { freePercent: 60 }
-    limits = { headlessAgents: 10, memoryFreePercent: 15 }
+    limits = {
+      headlessAgents: 10,
+      memoryFreePercent: 15,
+      cpuPressurePercent: 40,
+      headroom: SPAWN_HEADROOM_LIMITS,
+    }
     supervisor = new Supervisor(core, {
       countdownMs: COUNTDOWN_MS,
       seatJournal: entry => journal.push(entry),
       launcherRunning: async () => launcherUp,
-      machineGuard: { readMemoryFree: () => memory, limits: () => limits },
+      machineGuard: {
+        readMemoryFree: () => memory,
+        readCpuPressure: () => null,
+        readHeadroom: () => CLEAR_HEADROOM,
+        limits: () => limits,
+      },
       surface: {
         platform: 'darwin',
         spawn: () => ({ pid: 4242, unref: () => undefined, once: () => undefined }),
@@ -2740,6 +2781,96 @@ describe('a remote predecessor moving to the broker host (CC-951)', () => {
     })
 
     expect(refusals()).toEqual([expect.objectContaining({ name: 'scout', stage: 'route' })])
+  })
+
+  /**
+   * CC-1646 D2: a predecessor that landed on the Mac in its launcher's landing dir, via a handoff
+   * recording the workspace it left. `meta` is that handoff's, so a chain without an origin can be built.
+   */
+  function landedChain(landing: string, meta: Record<string, string>): string {
+    const first = core.append({
+      kind: 'agent_spawned',
+      actor: 'human',
+      target: 'scout',
+      body: 'brief',
+      meta: { name: 'scout', profile: 'explorer' },
+    }).msgId
+    const second = core.append({
+      kind: 'agent_spawned',
+      actor: 'human',
+      target: 'scout',
+      body: 'brief',
+      meta: { name: 'scout', profile: 'explorer', teleport_from: first, generation: '2' },
+    }).msgId
+    core.append({
+      kind: 'agent_handoff',
+      actor: 'scout',
+      ref: first,
+      body: 'h',
+      meta: { successor: second, landed_cwd: landing, ...meta },
+    })
+    connectFromAway(second, landing)
+    return second
+  }
+
+  const returnFrom = (agentId: string, cwd: string) =>
+    supervisor.teleport({
+      subject: subject(agentId, { cwd, hostPid: REMOTE_PID, host: 'caller-host' }),
+      handoff: 'h',
+      to: os.hostname(),
+      endsSelf: true,
+    })
+
+  it("lands the return leg in the chain's origin_cwd when the landing dir is missing here", async () => {
+    const landing = path.join(workspace(), 'agent-landing')
+    const origin = workspace()
+    const unrelated = workspace()
+    core.append({
+      kind: 'agent_handoff',
+      actor: 'other',
+      ref: 'someone-else',
+      body: 'h',
+      meta: { successor: 'x', origin_cwd: unrelated, landed_cwd: landing },
+    })
+    const agentId = landedChain(landing, { origin_cwd: origin })
+    core.append({
+      kind: 'agent_handoff',
+      actor: 'other',
+      ref: 'someone-else',
+      body: 'h',
+      meta: { successor: 'y', origin_cwd: unrelated, landed_cwd: landing },
+    })
+
+    const result = await returnFrom(agentId, landing)
+    await vi.advanceTimersByTimeAsync(10_000)
+
+    expect(result).toMatchObject({ ok: true, remote: true })
+    expect(planFor(result.agentId as string).cwd).toBe(origin)
+  })
+
+  it('refuses the return leg, naming both dirs, when neither exists here', async () => {
+    const landing = path.join(workspace(), 'agent-landing')
+    const origin = path.join(workspace(), 'example-workspace')
+    const agentId = landedChain(landing, { origin_cwd: origin })
+
+    const result = await returnFrom(agentId, landing)
+
+    expect(result.ok).toBe(false)
+    expect(result.reason).toContain(landing)
+    expect(result.reason).toContain(origin)
+    expect(rowsFor(agentId).map(r => r.kind)).not.toContain('agent_retired')
+  })
+
+  it('refuses unchanged when the chain recorded no origin_cwd', async () => {
+    const landing = path.join(workspace(), 'agent-landing')
+    const agentId = landedChain(landing, {})
+
+    const result = await returnFrom(agentId, landing)
+
+    expect(result).toMatchObject({
+      ok: false,
+      reason: expect.stringMatching(/working directory .* does not exist/),
+    })
   })
 
   it('refuses a caller whose agent-chat cannot end itself, and ends nothing', async () => {

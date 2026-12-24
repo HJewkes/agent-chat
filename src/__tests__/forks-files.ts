@@ -3,17 +3,25 @@
  * write fd, and the exec fails with ETXTBSY until that child execs (CC-462, CC-477).
  */
 export const EXEC_SCRIPT_FILES = [
+  'src/__tests__/budget.test.ts',
   'src/__tests__/gh-shim.test.ts',
   'src/__tests__/gh-shim-call-log.test.ts',
   'src/__tests__/gh-shim-rate-limit.test.ts',
   'src/__tests__/gh-shim-gateway.test.ts',
+  'src/__tests__/gh-shim-fallback.test.ts',
+  'src/__tests__/gh-write-ticket.test.ts',
+  'src/__tests__/gh-shim-write-gate.test.ts',
   'src/__tests__/leak-git-shim.test.ts',
   'src/__tests__/leak-git-shim-stash.test.ts',
   'src/__tests__/leak-git-shim-locale.test.ts',
   'src/__tests__/leak-git-shim-alias-source.test.ts',
   'src/__tests__/leak-git-shim-allowlist.test.ts',
+  'src/__tests__/leak-git-mirror.test.ts',
+  'src/__tests__/leak-git-shim-chain.test.ts',
+  'src/__tests__/leak-shim-skip-rows.test.ts',
   'src/__tests__/leak-shell-args.test.ts',
   'src/__tests__/leak-git-shim-protocol.test.ts',
+  'src/__tests__/leak-git-shim-protocol-config.test.ts',
   'src/__tests__/leak-git-config-differential.test.ts',
   'src/__tests__/gh-write.test.ts',
   'src/__tests__/gh-write-scan.test.ts',
@@ -22,10 +30,16 @@ export const EXEC_SCRIPT_FILES = [
   'src/__tests__/tmux-surface.test.ts',
   'src/__tests__/launch-plan.test.ts',
   'src/__tests__/leak-pre-push.test.ts',
+  'src/__tests__/leak-pre-push-policy.test.ts',
+  'src/__tests__/profile-push-policy.test.ts',
+  'src/__tests__/leak-git-config-routes.test.ts',
   'src/__tests__/leak-pretool-shells.test.ts',
   'src/__tests__/leak-pretool-heredoc.test.ts',
   'src/__tests__/leak-pretool-piped-shell.test.ts',
+  'src/__tests__/shell-words-dup-subscript.test.ts',
   'src/__tests__/leak-pretool-stdin-sources.test.ts',
+  'src/__tests__/leak-pretool-shell-command-word.test.ts',
+  'src/__tests__/leak-pretool-hidden-sub.test.ts',
   'src/__tests__/posix-shell-shebang.test.ts',
   'src/__tests__/spawn-attach-live.test.ts',
   'src/__tests__/burndown-watchdog-unusable.test.ts',
@@ -43,6 +57,10 @@ export const EXEC_SCRIPT_FILES = [
   'src/__tests__/leak-pretool-locale-quote.test.ts',
   'src/__tests__/leak-pretool-push-expansion.test.ts',
   'src/__tests__/leak-pretool-job-wrappers.test.ts',
+  'src/__tests__/leak-pretool-exec-wrappers.test.ts',
+  'src/__tests__/leak-pretool-busybox.test.ts',
+  'src/__tests__/git-sandbox-rows.test.ts',
+  'src/__tests__/leak-include-fifo.test.ts',
 ]
 
 /**
@@ -54,9 +72,10 @@ export const FORKS_FILES = [
   'src/__tests__/seat-journal.test.ts',
   // Sets process.env.TZ, which a worker thread keeps in its own env copy and never applies.
   'src/__tests__/seat-dispatches-verb.test.ts',
-  // The next six point HOME at a temp dir for the in-process broker, but os.homedir() in a
+  // The next seven point HOME at a temp dir for the in-process broker, but os.homedir() in a
   // worker thread still returns the developer's real home.
   'src/__tests__/spawn-account.test.ts',
+  'src/__tests__/spawn-account-request.test.ts',
   'src/__tests__/spawn-home-cwd.test.ts',
   'src/__tests__/spawn-default-account.test.ts',
   'src/__tests__/resume-role-gate.test.ts',

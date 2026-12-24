@@ -1,10 +1,11 @@
-import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 
 import { SAFE_GIT_PROTOCOLS } from '../git.js'
 import { ALIAS_NAME } from './git-alias.js'
+import { probeGit, writeGitMirror } from './git-mirror.js'
 import { ENVIRONMENT_SCRUB, hardenedShebang, posixShell } from './posix-shell.js'
+import { isAgentChatShim, SHIM_HEADER } from './shim-header.js'
 
 /** Names the dir holding the agent's `git` shim in the launch plan; `run-agent` puts it first on PATH. */
 export const GIT_SHIM_DIR_ENV = 'AGENT_CHAT_GIT_SHIM_DIR'
@@ -162,18 +163,57 @@ const HIDE_GIT_CONFIG = `unset caller_git_config
 case \${GIT_CONFIG+set} in set) caller_git_config=$GIT_CONFIG; unset GIT_CONFIG ;; esac`
 const RESTORE_GIT_CONFIG = `[ -z "\${caller_git_config+set}" ] || export GIT_CONFIG="$caller_git_config"`
 
-// pinGitProtocols in sh: git reads GIT_ALLOW_PROTOCOL over every protocol.*.allow scope, so `ext::` never runs (CC-1095).
-const PIN_PROTOCOLS = `safe_protocols=${shQuote(SAFE_GIT_PROTOCOLS.join(':'))}
-if [ -n "\${GIT_ALLOW_PROTOCOL+set}" ]; then
+// TP-4249: git puts its exec-path first on the PATH of every shell it starts, so pinning the mirror
+// on every run makes such a shell's git the shim, even after an unset; a dashed name is the subcommand.
+const PIN_MIRROR = `[ -z "$mirror" ] || export GIT_EXEC_PATH="$mirror"
+case \${0##*/} in git-?*) set -- "\${0##*/git-}" "$@" ;; esac`
+
+// agentEnv and launch-agent still export this exact list (CC-1587), so the shim reads it as unset.
+const LEGACY_PIN = 'file:git:http:https:ssh'
+
+// CC-1095 without overriding config (CC-1336): an exported list outranks every protocol.*.allow, but a
+// last GIT_CONFIG_COUNT pair outranks every config file and include, so git reads all other policy itself.
+const PIN_PROTOCOLS = `refuse_pin() {
+  printf '%s\\n' "git-shim: refused ($1): $2 ${DOCS}" >&2
+  exit 2
+}
+safe_protocols=${shQuote(SAFE_GIT_PROTOCOLS.join(':'))}
+case \${GIT_ALLOW_PROTOCOL+set}:\${GIT_ALLOW_PROTOCOL-} in
+: | set:${LEGACY_PIN}) unset GIT_ALLOW_PROTOCOL ;;
+*)
   pinned= rest=$GIT_ALLOW_PROTOCOL:
   while [ -n "$rest" ]; do
     protocol=\${rest%%:*} rest=\${rest#*:}
     case :$safe_protocols: in *":$protocol:"*) [ -z "$protocol" ] || pinned=\${pinned:+$pinned:}$protocol ;; esac
   done
-else
-  pinned=$safe_protocols
-fi
-export GIT_ALLOW_PROTOCOL="$pinned"`
+  export GIT_ALLOW_PROTOCOL="$pinned" ;;
+esac
+count=\${GIT_CONFIG_COUNT:-0}
+case $count in *[!0-9]* | ??????????*) refuse_pin config-count "GIT_CONFIG_COUNT is not a count git reads." ;; esac
+count=\${count#"\${count%%[!0]*}"} count=\${count:-0} i=0 last_key= last_value=
+while [ "$i" -lt "$count" ]; do
+  eval "[ -n \\"\\\${GIT_CONFIG_KEY_$i+set}\\" ] && [ -n \\"\\\${GIT_CONFIG_VALUE_$i+set}\\" ]" ||
+    refuse_pin config-count "GIT_CONFIG_COUNT is $count but GIT_CONFIG_KEY_$i or GIT_CONFIG_VALUE_$i is unset."
+  eval "last_key=\\$GIT_CONFIG_KEY_$i last_value=\\$GIT_CONFIG_VALUE_$i"
+  i=$((i + 1))
+done
+if [ "$last_key" != protocol.ext.allow ] || [ "$last_value" != never ]; then
+  eval "export GIT_CONFIG_KEY_$count=protocol.ext.allow GIT_CONFIG_VALUE_$count=never"
+  export GIT_CONFIG_COUNT=$((count + 1))
+fi`
+
+// Only -c, --config-env and GIT_CONFIG_PARAMETERS rank after the pin's pair, and git evaluates a
+// command-line includeIf against this cwd, not a repo the command creates, so either refuses.
+const EXT_CHECK = `ext=$(eval "\\"\\$real\\"$cmdglobals config --get protocol.ext.allow" 2>/dev/null) ||
+  refuse_pin ext-transport "git could not read its command-line config, so the shim cannot tell whether ext:: may run."
+case $ext in [Nn][Ee][Vv][Ee][Rr]) ;; *)
+  refuse_pin ext-transport "-c, --config-env or GIT_CONFIG_PARAMETERS sets protocol.ext.allow, and ext:: runs its URL as a shell command." ;;
+esac
+includes=$(eval "\\"\\$real\\"$cmdglobals config --show-scope --name-only --get-regexp '^include(if\\\\..*)?\\\\.path\\$'" 2>/dev/null)
+case $? in 0 | 1) ;; *) refuse_pin ext-transport "git could not list its command-line includes." ;; esac
+case $nl$includes in *"$nl"command"$tab"*)
+  refuse_pin ext-transport "a command-line include or includeIf could set protocol.ext.allow where the shim cannot read it." ;;
+esac`
 
 // A listed name runs only the body in the config files the agent had at spawn: a -c, --config-env or
 // GIT_CONFIG_* value, an include one adds, or a HOME, XDG_CONFIG_HOME or GIT_CONFIG_* file swap must not replace it.
@@ -187,19 +227,26 @@ const SHADOWED_FN = `shadowed() {
   [ "$body" != "$alias" ]
 }`
 
+// TP-4249: a bare --exec-path only prints; a dir other than the mirror would undo the pin for git's child shells.
+const FOREIGN_EXEC_PATH_FN = `foreign_exec_path() {
+  case $1 in --exec-path=*) [ -z "$mirror" ] || [ "\${1#--exec-path=}" != "$mirror" ] ;; *) return 1 ;; esac
+}`
+
 // Fails closed: a word it cannot resolve, or an alias chain past the cap, refuses rather than execs.
 const RESOLVE_FN = `resolve() {
-  globals= fileglobals= depth=0
+  globals= fileglobals= cmdglobals= depth=0
   while [ $# -gt 0 ]; do
     case $1 in
     ${VALUED_GLOBALS})
       [ $# -ge 2 ] || return 1
       quote "$1"; globals="$globals $q"; option=$q; quote "$2"; globals="$globals $q"
-      case $1 in -c | --config-env) ;; *) fileglobals="$fileglobals $option $q" ;; esac
+      case $1 in -c | --config-env) cmdglobals="$cmdglobals $option $q" ;; *) fileglobals="$fileglobals $option $q" ;; esac
       shift 2; continue ;;
     -*)
+      foreign_exec_path "$1" &&
+        refuse_pin exec-path "--exec-path=<dir> makes git run its helpers, and the git its shells find, from a dir other than the shim's mirror."
       quote "$1"; globals="$globals $q"
-      case $1 in -c?* | --config-env=*) ;; *) fileglobals="$fileglobals $q" ;; esac
+      case $1 in -c?* | --config-env=*) cmdglobals="$cmdglobals $q" ;; *) fileglobals="$fileglobals $q" ;; esac
       shift; continue ;;
     push) break ;;
     remote-ext) refuse_ext ;;
@@ -451,10 +498,13 @@ export const gitShimScript = (
   shell = posixShell(),
   shellAliases: readonly string[] = [],
   spawnHome: SpawnConfigHome = {},
+  mirror = '',
 ): string =>
   `${hardenedShebang(shell)}
-# Written by agent-chat at each spawn (TP-596); local edits are overwritten.
-${ENVIRONMENT_SCRUB}${HIDE_GIT_CONFIG}
+${SHIM_HEADER} at each spawn (TP-596); local edits are overwritten.
+${ENVIRONMENT_SCRUB}mirror=${shQuote(mirror)}
+${PIN_MIRROR}
+${HIDE_GIT_CONFIG}
 ${PIN_PROTOCOLS}
 real=${shQuote(real)}
 guard=${shQuote(guard)}
@@ -475,6 +525,7 @@ ${EXTERNAL_FN}
 ${MENTIONS_PUSH_FN}
 ${ARGS_PUSH_FN}
 ${SHADOWED_FN}
+${FOREIGN_EXEC_PATH_FN}
 ${RESOLVE_FN}
 ${CFG_FN}
 ${VALUES_FN}
@@ -489,11 +540,12 @@ ${LOCAL_ONLY_FN}
 if resolve "$@"; then
 ${HOOKS_CHECK}
 fi
+${EXT_CHECK}
 ${RESTORE_GIT_CONFIG}
 exec "$real" "$@"
 `
 
-const realpathOr = (file: string): string => {
+export const realpathOr = (file: string): string => {
   try {
     return fs.realpathSync(file)
   } catch {
@@ -501,7 +553,7 @@ const realpathOr = (file: string): string => {
   }
 }
 
-const isExecutableFile = (file: string): boolean => {
+export const isExecutableFile = (file: string): boolean => {
   try {
     fs.accessSync(file, fs.constants.X_OK)
     return fs.statSync(file).isFile()
@@ -510,30 +562,36 @@ const isExecutableFile = (file: string): boolean => {
   }
 }
 
-/** The first `git` on PATH that is not the shim; kept unresolved so a package upgrade does not strand it. */
+/**
+ * The first `git` on PATH that is not an agent-chat shim, this one or any other (CC-1653: another
+ * shim baked as the real git runs its own guard's checks against this shim's hooks dir). Kept
+ * unresolved so a package upgrade does not strand it.
+ */
 export function findRealGit(pathValue: string, shimDir: string): string | undefined {
   const shim = realpathOr(path.join(shimDir, 'git'))
   const ownDir = realpathOr(shimDir)
   for (const dir of pathValue.split(path.delimiter)) {
     if (!path.isAbsolute(dir) || realpathOr(dir) === ownDir) continue
     const candidate = path.join(dir, 'git')
-    if (isExecutableFile(candidate) && realpathOr(candidate) !== shim) return candidate
+    if (isExecutableFile(candidate) && realpathOr(candidate) !== shim && !isAgentChatShim(candidate))
+      return candidate
   }
   return undefined
 }
 
-/** Empty on failure; the shim then reads the list itself on each call, and `push` is matched by name first. */
+/** Read with GIT_EXEC_PATH unset, so it stays the real core under a nested launch; empty on failure. */
 const gitExecPath = (real: string): string => {
   try {
-    return execFileSync(real, ['--exec-path'], { encoding: 'utf8', timeout: 5000 }).trim()
+    return probeGit(real, ['--exec-path']).trim()
   } catch {
     return ''
   }
 }
 
+/** Empty on failure; the shim then reads the list itself on each call, and `push` is matched by name first. */
 function gitBuiltins(real: string): string[] {
   try {
-    return execFileSync(real, ['--list-cmds=builtins'], { encoding: 'utf8', timeout: 5000 })
+    return probeGit(real, ['--list-cmds=builtins'])
       .split('\n')
       .filter(name => /^[a-z0-9-]+$/.test(name))
   } catch {
@@ -552,11 +610,14 @@ export function writeGitShim(
   const real = findRealGit(pathValue, dir)
   if (real === undefined) return false
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 })
+  const builtins = gitBuiltins(real)
+  const execPath = gitExecPath(real)
+  const mirror = writeGitMirror(dir, real, execPath, builtins)
   const target = path.join(dir, 'git')
   const temp = `${target}.${process.pid}.tmp`
   fs.writeFileSync(
     temp,
-    gitShimScript(real, guard, gitBuiltins(real), gitExecPath(real), posixShell(), shellAliases, spawnHome),
+    gitShimScript(real, guard, builtins, execPath, posixShell(), shellAliases, spawnHome, mirror),
     { mode: 0o755 },
   )
   fs.chmodSync(temp, 0o755)

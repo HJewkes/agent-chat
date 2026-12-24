@@ -1,7 +1,7 @@
 import { GIT_SHIM_DIR_ENV, gitShimDirFor } from '../leak-guard/git-shim.js'
-import { gitHooksEnv } from '../leak-guard/hooks-dir.js'
+import { gitHooksEnv, noRewriteHooksDir } from '../leak-guard/hooks-dir.js'
 import { isInteractiveSurface } from '../protocol.js'
-import { inboxSpoolDir } from '../server/inbox-spool.js'
+import { HOST_MODE_ENV, inboxSpoolDir } from '../server/inbox-spool.js'
 import { settingSourcesFor, strictMcpFor } from './launch-policy.js'
 import { roleOf } from './profiles.js'
 import { RESUMED_BRIEF } from './resume-session.js'
@@ -126,7 +126,20 @@ const RESERVED_ENV =
 const profileEnv = (profile: AgentProfile): Record<string, string> =>
   Object.fromEntries(Object.entries(profile.env ?? {}).filter(([key]) => !RESERVED_ENV.test(key)))
 
-const envFor = (input: LaunchPlanInput): Record<string, string> => ({
+/**
+ * The leak guard's pre-push hook (CC-268), in every repo the agent pushes from, with no repo config
+ * written, and the push-time git shim (TP-596) that checks that same hooks path; AGENT_CHAT_ keeps a
+ * profile from moving it. Every profile gets the dir whose hook also bakes in the push policy (CC-1633)
+ * unless it opts out with `scan-only` by name, so a profile file that omits the field fails closed (CC-1650).
+ */
+function guardEnv(input: LaunchPlanInput): Record<string, string> {
+  if (input.gitHooksDir === undefined) return {}
+  const dir =
+    input.profile.pushPolicy === 'scan-only' ? input.gitHooksDir : noRewriteHooksDir(input.gitHooksDir)
+  return { ...gitHooksEnv(dir), [GIT_SHIM_DIR_ENV]: gitShimDirFor(dir) }
+}
+
+const envFor = (input: LaunchPlanInput, print: boolean): Record<string, string> => ({
   ...profileEnv(input.profile),
   // CC-1553: the typed field wins over a raw `env` entry, and the variable outranks Claude Code's own settings.
   ...(input.profile.cacheTtl === undefined ? {} : { CLAUDE_CODE_PROMPT_CACHE_TTL: input.profile.cacheTtl }),
@@ -143,6 +156,8 @@ const envFor = (input: LaunchPlanInput): Record<string, string> => ({
   AGENT_CHAT_SURFACE: input.surface ?? input.profile.surface,
   // A print-mode host's MCP server spools pushes here for the inbox hook to show (CC-1455).
   AGENT_CHAT_INBOX_SPOOL: inboxSpoolDir(input.agentId),
+  // CC-1669: told outright, since a prompt holding a bare `--` hides `-p` from a read of the host's argv.
+  ...(print ? { [HOST_MODE_ENV]: 'print' } : {}),
   // Defaults chosen by whoever spawned it, applied on that first registration —
   // so an agent is already listening to the right things before its first turn,
   // rather than needing the model to remember to subscribe.
@@ -159,10 +174,7 @@ const envFor = (input: LaunchPlanInput): Record<string, string> => ({
   ...(input.configDir === undefined || input.configDirUnset === true
     ? {}
     : { CLAUDE_CONFIG_DIR: input.configDir }),
-  // The leak guard's pre-push hook (CC-268), in every repo the agent pushes from, with no repo config written.
-  ...(input.gitHooksDir === undefined ? {} : gitHooksEnv(input.gitHooksDir)),
-  // The push-time git shim (TP-596) checks that same hooks path; AGENT_CHAT_ keeps a profile from moving it.
-  ...(input.gitHooksDir === undefined ? {} : { [GIT_SHIM_DIR_ENV]: gitShimDirFor(input.gitHooksDir) }),
+  ...guardEnv(input),
   // CC-1346: a Playwright install's GC prunes browsers other checkouts still use from the shared cache.
   PLAYWRIGHT_SKIP_BROWSER_GC: '1',
   // `run-agent` writes the agent's name as the terminal title, and Claude Code
@@ -194,6 +206,27 @@ function settingSourceArgs(input: LaunchPlanInput): string[] {
   const sources = settingSourcesFor(input.profile, input.cwdHoldsUserSettings)
   return sources === undefined ? [] : ['--setting-sources', sources.join(',')]
 }
+
+/** ToolSearch reaches the deferred MCP tools, agent-chat's own included; Monitor is how a worker waits. */
+const WORKER_KEPT_TOOLS = ['ToolSearch', 'Monitor']
+
+/**
+ * CC-1593: a worker's `--tools`, the built-ins its allowedTools name plus the kept ones.
+ * Every schema left out of the set (ScheduleWakeup, ListAgents, ...) leaves every turn's prompt.
+ * `Bash(git log:*)` names Bash; an `mcp__` grant is no built-in, and `--tools` keeps MCP deferred.
+ */
+function workerTools(profile: AgentProfile): string[] {
+  const denied = new Set(profile.disallowedTools ?? [])
+  const named = profile.allowedTools
+    .filter(tool => !tool.startsWith('mcp__'))
+    .map(tool => tool.split('(')[0] ?? '')
+  return [...new Set([...named, ...WORKER_KEPT_TOOLS])].filter(tool => tool !== '' && !denied.has(tool))
+}
+
+const toolsArgs = (profile: AgentProfile): string[] =>
+  roleOf(profile) === 'worker' && profile.allowedTools.length > 0
+    ? ['--tools', workerTools(profile).join(',')]
+    : []
 
 /** agent-chat's plugin first, then any carried target it does not already name. */
 const channelTargets = (input: LaunchPlanInput): string[] => [
@@ -249,6 +282,7 @@ export function buildLaunchPlan(input: LaunchPlanInput): LaunchPlan {
   // them, and wrong for anything else.
   if (profile.allowedTools.length > 0)
     args.push('--allowed-tools', [...profile.allowedTools, AGENT_CHAT_TOOLS].join(','))
+  args.push(...toolsArgs(profile))
   if (profile.disallowedTools?.length) args.push('--disallowed-tools', profile.disallowedTools.join(','))
   for (const dir of input.extraDirs ?? []) args.push('--add-dir', dir)
 
@@ -268,6 +302,8 @@ export function buildLaunchPlan(input: LaunchPlanInput): LaunchPlan {
     // posture inherited from the environment could never be answered by a human.
     // Visible surfaces deliberately emit no flag at all and inherit normally.
     args.push('--permission-mode', 'default')
+    // CC-1598: cwd, memory path and git status move to the first turn, so same-profile workers share a cached prefix.
+    if (roleOf(profile) === 'worker') args.push('--exclude-dynamic-system-prompt-sections')
   } else {
     // `claude [options] [prompt]` — the positional prompt is what makes an
     // interactive agent actually START. Without it the pane opened, Claude Code
@@ -309,7 +345,7 @@ export function buildLaunchPlan(input: LaunchPlanInput): LaunchPlan {
     bin: 'claude',
     args,
     cwd: input.cwd,
-    env: envFor(input),
+    env: envFor(input, print),
     ...unsetEnvFor(input, interactive),
     // Headless already delivers its turn on stdin, so a resume message needs no
     // extra flag here — it just displaces the brief, which on a resume would

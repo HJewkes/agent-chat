@@ -795,7 +795,7 @@ describe('burndown tick gates', () => {
 
   it('pins the dry-run output of a tick with no seats configured', async () => {
     // The brief names the fixture repo twice, so its length moves with the temp dir.
-    const BRIEF_CHARS_BESIDE_PATHS = 1986
+    const BRIEF_CHARS_BESIDE_PATHS = 2034
     initiative({ 'DM-1': task('DM-1', 1), 'DM-2': task('DM-2', 2), 'DM-3': 'id: DM-3\nstatus: open\n' })
     writeLedger(burndownLedgerPath(), {
       version: 1,
@@ -2028,7 +2028,9 @@ describe('burndown tick wakes the decider', () => {
 
     await tickBroker(client).resume('decider', 'wake up')
 
-    expect(sent).toEqual([{ t: 'resume', name: 'decider', surface: 'headless', message: 'wake up' }])
+    expect(sent).toEqual([
+      { t: 'resume', name: 'decider', surface: 'headless', message: 'wake up', source: 'burndown' },
+    ])
   })
 
   it('does not wake for a question younger than 5 minutes', async () => {
@@ -2200,7 +2202,14 @@ describe('burndown tick wakes the decider', () => {
 describe('burndown tick settles proposed briefs through one decider gate (CC-1234)', () => {
   const TODAY = '2026-09-26'
   const PROPOSED = `brief:proposed=${TODAY}`
-  const slice = { n: 'a', title: 'one slice', points: 2, doneWhen: 'tests pass', owns: ['src/a.ts'] }
+  const slice = {
+    n: 'a',
+    title: 'one slice',
+    points: 2,
+    est_lines: 100,
+    doneWhen: 'tests pass',
+    owns: ['src/a.ts'],
+  }
   const planWith = (slices: unknown[]): string =>
     `# Plan\n\n\`\`\`burndown-slices\n${JSON.stringify(slices)}\n\`\`\`\n`
   const LINTED = planWith([slice])
@@ -3164,7 +3173,8 @@ describe('burndown tick reads the real broker view and checkouts (CC-946)', () =
     seatPolicy()
     config({ seats: ['seat-t'] })
     seatInitiative({ 'DM-1': seatTask('DM-1') })
-    const slices = '[{"n":"a","title":"t","points":1,"doneWhen":"done","owns":["src/x.ts"]}]'
+    const slices =
+      '[{"n":"a","title":"t","points": 1, "est_lines": 100,"doneWhen":"done","owns":["src/x.ts"]}]'
     write(
       planPathFor(path.join(world, 'aw', 'demo'), 'DM-1'),
       `# plan\n\n\`\`\`burndown-slices\n${slices}\n\`\`\`\n`,
@@ -3375,6 +3385,7 @@ describe('burndown tick closes an all-released parent whose slices landed (CC-12
       dependsOn: [],
       owns: [`${n}.ts`],
       points: 1,
+      est_lines: 100,
       doneWhen: `${n} passes.`,
     }))
     write(

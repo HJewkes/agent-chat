@@ -1,7 +1,7 @@
 import path from 'node:path'
 import { z } from 'zod'
 import { OPS } from './ops.js'
-import { lintSlices, sliceWarnings } from './slice-lint.js'
+import { lintSlices, sliceWarnings, type LintOptions } from './slice-lint.js'
 
 /**
  * Parses what a tick-spawned agent leaves behind: the first line of its final
@@ -22,6 +22,8 @@ export interface Report {
   pr?: string
   /** A planner's plan file, from its `Plan: <absolute path>` line. */
   plan?: string
+  /** CC-1660: the optional `Friction:` line, what slowed the worker down, or `none`. */
+  friction?: string
   firstLine: string
   text: string
 }
@@ -45,6 +47,8 @@ export function parseReport(text: string): Report {
   if (pr !== undefined) report.pr = pr
   const plan = field(lines, 'Plan')
   if (plan !== undefined) report.plan = plan
+  const friction = field(lines, 'Friction')
+  if (friction !== undefined) report.friction = friction
   return report
 }
 
@@ -67,13 +71,30 @@ export const Contract = z.object({
 })
 export type Contract = z.infer<typeof Contract>
 
-/** CC-1259: one open PR the slice may share one exact owns path with, because the planner read both edits as line-local. */
-export const AcceptedOverlap = z.object({
-  pr: z.number().int().positive(),
-  path: z.string().min(1),
-  why: z.string().trim().min(1),
-})
+/**
+ * CC-1259: one open PR the slice may share one exact owns path with, because the planner read both edits as line-local.
+ * CC-1303: or one ledger slice, named by `task` and `slice`, whose owns hold the path before its PR opens.
+ */
+export const AcceptedOverlap = z
+  .object({
+    pr: z.number().int().positive().optional(),
+    task: z.string().min(1).optional(),
+    slice: z.string().min(1).optional(),
+    path: z.string().min(1),
+    why: z.string().trim().min(1),
+  })
+  .refine(
+    a =>
+      a.pr !== undefined
+        ? a.task === undefined && a.slice === undefined
+        : a.task !== undefined && a.slice !== undefined,
+    { message: 'name either pr, or task and slice' },
+  )
 export type AcceptedOverlap = z.infer<typeof AcceptedOverlap>
+
+/** `#<pr>`, or `<task> slice <slice>`: the holder an accepted overlap names, for reason lines. */
+export const acceptedHolder = (a: AcceptedOverlap): string =>
+  a.pr !== undefined ? `#${a.pr}` : `${a.task} slice ${a.slice}`
 
 const PlannedSlice = z.object({
   n: z.string().min(1),
@@ -87,6 +108,8 @@ const PlannedSlice = z.object({
   repo: z.string().optional(),
   points: z.number().optional(),
   doneWhen: z.string().optional(),
+  /** TP-4716: estimated changed lines as the review panel counts them (tests and changesets included). */
+  est_lines: z.number().optional(),
   contracts: z.array(Contract).default([]),
   /** CC-974: the ops the slice's doneWhen names; `[]` says its hits are subject matter. */
   ops: z.array(z.enum(OPS)).optional(),
@@ -106,7 +129,7 @@ export type SliceRead =
 const SLICES_BLOCK = /^```burndown-slices[ \t]*\n([\s\S]*?)^```[ \t]*$/m
 
 /** The planner's slices, or why the plan's `burndown-slices` block is missing, unreadable, or fails the lint. */
-export function readSlices(planText: string): SliceRead {
+export function readSlices(planText: string, opts: LintOptions = {}): SliceRead {
   const body = SLICES_BLOCK.exec(planText)?.[1]
   if (body === undefined) return { problems: ['plan has no burndown-slices block'] }
   let json: unknown
@@ -117,7 +140,7 @@ export function readSlices(planText: string): SliceRead {
   }
   const parsed = z.array(PlannedSlice).min(1).safeParse(json)
   if (!parsed.success) return { problems: parsed.error.issues.map(shapeProblem) }
-  const problems = lintSlices(parsed.data)
+  const problems = lintSlices(parsed.data, opts)
   if (problems.length > 0) return { problems }
   const slices = withDefaultRepo(parsed.data, planRepo(planText))
   return { slices, warnings: sliceWarnings(slices) }
