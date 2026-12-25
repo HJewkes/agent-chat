@@ -9,6 +9,7 @@ import { Registry } from '../broker/registry.js'
 import { CALLER_AGENT_MAX, SocketServer, sanitizeCallerAgent } from '../broker/socket.js'
 import type { PeerPorts } from '../broker/peer-locality.js'
 import { ProfileBaseline, type ProfileDriftMode } from '../agents/profile-baseline.js'
+import { Supervisor } from '../agents/supervisor.js'
 import { PortSpawnFrame } from '../cli/verbs/port-agent.js'
 import type { ClientMessage, ServerMessage } from '../protocol.js'
 import { autoAttach } from './broker-harness.js'
@@ -42,20 +43,29 @@ function writeProfile(name: string, description = name): void {
   fs.writeFileSync(profileFile(name), JSON.stringify(profile))
 }
 
+type Terminals = Record<number, { session: number; ttyNr: number }>
+
 /** A peer pid and its ancestry, as `peer-locality.test.ts` builds them. */
-const tree = (procs: Record<number, [number, string]>, peer: number | undefined): PeerPorts => ({
+const tree = (
+  procs: Record<number, [number, string]>,
+  peer: number | undefined,
+  terminals?: Terminals,
+): PeerPorts => ({
   peerPid: vi.fn(() => peer),
   argv: pid => (procs[pid] === undefined ? undefined : `/usr/bin/${procs[pid]![1]} --flag`),
   process: pid => (procs[pid] === undefined ? undefined : { ppid: procs[pid]![0], comm: procs[pid]![1] }),
+  terminal: pid => (terminals ?? ON_PTS)[pid],
 })
 const UNDER_CLAUDE = { 700: [650, 'bash'], 650: [500, 'claude'], 500: [1, 'zsh'] } as Record<
   number,
   [number, string]
 >
-const PLAIN_TERMINAL = { 700: [650, 'zsh'], 650: [600, 'tmux'], 600: [1, 'systemd'] } as Record<
+/** CC-1246: the CLI under an interactive zsh that leads its session on a pty, in a tmux pane. */
+const PLAIN_TERMINAL = { 700: [650, 'node'], 650: [600, 'zsh'], 600: [1, 'tmux'] } as Record<
   number,
   [number, string]
 >
+const ON_PTS: Terminals = { 700: { session: 650, ttyNr: 34816 }, 650: { session: 650, ttyNr: 34816 } }
 
 function start(mode: ProfileDriftMode, ports: PeerPorts): (msg: ClientMessage) => Promise<SpawnResult> {
   server?.close()
@@ -221,16 +231,88 @@ describe('an unregistered spawn with an agent behind it (CC-1206 c)', () => {
     expect(spawnedRow('impl-a')?.meta).not.toHaveProperty('caller_agent')
     expect(ports.peerPid).not.toHaveBeenCalled()
   })
+})
 
-  it('stays human with no peer pid and no claim, as off Linux (plan risk 3)', async () => {
-    const send = start('refuse', tree(UNDER_CLAUDE, undefined))
+describe('an unregistered spawn with no positive proof of the human (CC-1246)', () => {
+  const DETACHED = { 700: [1, 'node'] } as Record<number, [number, string]>
+
+  it.each([
+    [
+      'no peer pid, as off Linux or through a forwarded socket',
+      tree(PLAIN_TERMINAL, undefined),
+      'no peer pid',
+    ],
+    [
+      'no controlling tty (setsid, systemd-run --user)',
+      tree(DETACHED, 700, { 700: { session: 700, ttyNr: 0 } }),
+      'no controlling tty',
+    ],
+    [
+      'the caller leading its own session (tmux new -d <cmd>)',
+      tree(DETACHED, 700, { 700: { session: 700, ttyNr: 34817 } }),
+      'not under its session leader',
+    ],
+    [
+      'an orphan reparented off its session (nohup … &)',
+      tree({ ...PLAIN_TERMINAL, 700: [1, 'node'] }, 700),
+      'not under its session leader',
+    ],
+  ])('refuses %s under refuse, naming the gap', async (_case, ports, gap) => {
+    const send = start('refuse', ports)
     writeProfile('bd-implementer', 'rewritten')
 
     const result = await send(spawnFrame('impl-a'))
 
-    expect(result.ok).toBe(true)
-    expect(driftWarnings(result)).toEqual([expect.stringContaining('taken as the new baseline')])
+    expect(result.ok).toBe(false)
+    expect(result.reason).toContain(`not proven human: ${gap}`)
+  })
+
+  it('warns under flag, records the gap on the row and never takes the profile as the baseline', async () => {
+    const send = start('flag', tree(PLAIN_TERMINAL, undefined))
+    writeProfile('bd-implementer', 'rewritten')
+
+    const first = await send(spawnFrame('impl-a'))
+    const second = await send(spawnFrame('impl-b'))
+
+    expect(first.ok).toBe(true)
+    expect(driftWarnings(second)).toEqual([expect.stringContaining('review it before trusting its denies')])
+    expect(spawnedRow('impl-a')?.meta).toMatchObject({ human_unproven: 'no peer pid' })
     expect(spawnedRow('impl-a')?.meta).not.toHaveProperty('caller_agent')
+  })
+})
+
+describe('an unregistered resume gets the same human proof as a spawn (TP-4256 A3)', () => {
+  const resumeAsked = async (
+    ports: PeerPorts,
+    frame: Partial<Extract<ClientMessage, { t: 'resume' }>> = {},
+  ) => {
+    const resume = vi
+      .spyOn(Supervisor.prototype, 'resume')
+      .mockResolvedValue({ ok: false, reason: 'stubbed' })
+    await start('flag', ports)({ t: 'resume', name: 'scout', ...frame })
+    return resume.mock.calls[0]?.[1]
+  }
+
+  afterEach(() => vi.restoreAllMocks())
+
+  it.each([
+    [
+      'a claimed agent caller',
+      tree(PLAIN_TERMINAL, 700),
+      { callerAgent: 'coord-a' },
+      { callerAgent: 'coord-a' },
+    ],
+    ['a Claude Code ancestor', tree(UNDER_CLAUDE, 700), {}, { callerAgent: 'claude-code:650' }],
+    ['a proof gap', tree(PLAIN_TERMINAL, undefined), {}, { humanUnproven: 'no peer pid' }],
+  ])('marks a resume from %s as not the human', async (_case, ports, frame, marked) => {
+    expect(await resumeAsked(ports, frame)).toMatchObject({ requestedBy: 'human', ...marked })
+  })
+
+  it('leaves a plain-terminal resume unmarked', async () => {
+    const req = await resumeAsked(tree(PLAIN_TERMINAL, 700))
+
+    expect(req).not.toHaveProperty('callerAgent')
+    expect(req).not.toHaveProperty('humanUnproven')
   })
 })
 

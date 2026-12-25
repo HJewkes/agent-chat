@@ -1,9 +1,12 @@
 import { AsyncLocalStorage } from 'node:async_hooks'
 import fs from 'node:fs'
+import path from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import {
   encode,
   lineReader,
+  ACCOUNT_GUARD,
+  ACCOUNT_MOVE_GUARD,
   HUMAN,
   isAnswerChannel,
   isAgentTeleportReason,
@@ -14,6 +17,7 @@ import {
   type ClientMessage,
   type Correlated,
   type DeliveredMessage,
+  type HostProbeMissing,
   type ItemShape,
   type PermissionBehavior,
   type ServerMessage,
@@ -23,13 +27,26 @@ import {
 } from '../protocol.js'
 import { requestFingerprint, type KeyedFrame } from '../protocol-fingerprint.js'
 import { dedupeKey, nonceRefusal, RequestDedupe } from './request-dedupe.js'
-import { cliEntry, socketPath } from '../paths.js'
+import { agentsDir, cliEntry, socketPath } from '../paths.js'
 import { logEvent, loggedCount } from './log.js'
 import { selfGrantFrameRefusal } from './self-grant-frame.js'
+import { integrityFrameRefusal } from './integrity-frame.js'
+import { IntegrityLedger } from './integrity-ledger.js'
+import { INTEGRITY_MODE } from './integrity-wired.js'
+import { verdictReason, wouldDenyWriter, type NoteWouldDeny } from './integrity-shadow.js'
+import { INTEGRITY_QUARANTINE, INTEGRITY_WIRED_SINCE } from './event-log.js'
+import { SettingsWatch } from './settings-watch.js'
 import { sendMeta, sendMetaRefusal } from './send-meta.js'
-import { type Escalation, type RouteResult } from './registry.js'
+import { type Escalation, type IdentityBinding, type RouteResult } from './registry.js'
 import { sanitizeCarried, type CarriedFlags } from './host-channels.js'
-import { BrokerCore, readoptRegistration, type Conn, type EndorseApproval } from './core.js'
+import {
+  BrokerCore,
+  readoptRegistration,
+  type Conn,
+  type EndorseApproval,
+  type VerdictResult,
+} from './core.js'
+import type { OpenApproval } from './event-store.js'
 import { recoverHandoff, returningSession } from './handoff-recovery.js'
 import type { SlotUsage } from '../agents/semaphore.js'
 import { viewRoster } from '../agents/roster-filter.js'
@@ -50,16 +67,29 @@ import { newestBuildMtime, stalenessWarning } from './staleness.js'
 import { findGitRoot } from '../git.js'
 import { resolveSpawnCwd } from './spawn-default-cwd.js'
 import { readMeta } from './lifecycle.js'
-import { resolveDeciderAgentId, resolveHostProofMode, resolveMachines } from '../config.js'
+import { knownMachineAliases } from '../agents/machine-registry.js'
+import { resolveDeciderAgentId, resolveHostProofMode } from '../config.js'
 import { shapeMeta } from '../inbox/item-shape.js'
 import { fileServiceAsk } from './service-ask.js'
 import { PERMISSION_WAITING, permissionNoticeText } from './permission-notice.js'
 import { brokerHost } from './host-guard.js'
-import { claudeCodeAncestor, linuxPeerPorts, provePeerLocal, type PeerPorts } from './peer-locality.js'
+import {
+  claudeCodeAncestorOf,
+  humanProofGap,
+  linuxPeerPorts,
+  provePeerLocal,
+  type PeerPorts,
+} from './peer-locality.js'
 import { HostDirectory, type LauncherHello } from './host-directory.js'
 import { brokerKeyFor, proofMatches } from './launcher-key.js'
 import { jobKickRequest, type JobKick } from './job-kick.js'
 import { noticeWakeCapped } from './codex-wake-cap.js'
+import { DeclaredCallers, declaredIdOf, resolveDeclared, type Caller } from './declared-callers.js'
+import { class2RequesterOf, isRefusal, type Class2Asker, type Class2Requester } from './class2-requester.js'
+import { classOf } from './frame-classes.js'
+import { legacyClientHint, protocolRefusal, PROTOCOL_TOO_OLD, type ClientBuild } from '../protocol-version.js'
+import { LauncherDrift } from './launcher-drift.js'
+import { ownBuildCommit } from '../build-commit.js'
 
 /**
  * Ceiling on one `inbox_since` read, so a watcher arming against an old cursor
@@ -80,6 +110,33 @@ const WATCH_MAX_BATCH = 50
  * rubber-stamped.
  */
 const MAX_OPEN_ENDORSEMENTS = 2
+
+/** A path check on the realpath of a broker-owned root, never a match on the text a caller sent. */
+function insideDir(candidate: string, root: string): boolean {
+  let real = path.resolve(root)
+  try {
+    real = fs.realpathSync(root)
+  } catch {
+    // No agents root yet: compare against the path it will have.
+  }
+  const relative = path.relative(real, path.resolve(candidate))
+  const outside = relative === '..' || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)
+  return !outside
+}
+
+/**
+ * Files written for another host's broker: the dir lies outside this broker's agents root, and the
+ * broker's own entry for the agent is no symlink, so a link out of the root cannot claim it.
+ */
+function offBrokerDir(agentId: string, dir: string): boolean {
+  if (agentId !== path.basename(agentId) || agentId === '.' || agentId === '..') return false
+  try {
+    if (fs.lstatSync(path.join(agentsDir(), agentId)).isSymbolicLink()) return false
+  } catch {
+    // No local entry: nothing here to redirect.
+  }
+  return !insideDir(dir, agentsDir())
+}
 
 /** Shepherd names a fix-round successor with `-s<N>`; a caller that sends no marker is still read by it. */
 const FIX_ROUND = /-s\d+$/
@@ -124,6 +181,10 @@ const reply = (conn: Conn, message: ServerMessage): void => {
   conn.write(encode(scope.rid === undefined ? message : { ...message, rid: scope.rid }))
   scope.record?.(message)
 }
+
+/** A verdict from a non-socket human channel (TP-1989: `owner-console`) names it on the row it writes. */
+const auditMeta = (channel: string | undefined): { meta?: { channel: string } } =>
+  channel === undefined ? {} : { meta: { channel } }
 
 type KeyedReply = Extract<ServerMessage, { t: 'send_result' | 'spawn_result' }>
 interface KeyedJoiner {
@@ -196,7 +257,7 @@ const replyQueuedForSeat = (conn: Conn, to: string, msgId: string): void => {
  *
  * Named explicitly rather than derived from "is this connection registered",
  * because an UNREGISTERED connection is the normal shape of the human at the CLI
- * — `isHuman` is literally defined as having no name. A blanket check would fire
+ * — `admits` takes the human to be a connection with no name. A blanket check would fire
  * on every ordinary CLI command. Each frame here already refuses when there is no
  * name behind it; the list only says which refusals mean "you should have had a
  * registration", as opposed to "the human may not do this".
@@ -283,6 +344,9 @@ const replyTeleport = (conn: Conn, outcome: TeleportOutcome): void =>
 const optionalHost = (host: string | undefined): { host?: string } => (host === undefined ? {} : { host })
 const optionalCallerHost = (callerHost: string | undefined): { callerHost?: string } =>
   callerHost === undefined ? {} : { callerHost }
+/** CC-1614: read from the requester's own entry, never from a frame. */
+const requesterBindingOf = (entry: Class2Requester | undefined): { requesterBinding?: IdentityBinding } =>
+  entry?.binding === undefined ? {} : { requesterBinding: entry.binding }
 /** CC-1059: a launch report's verdict, with only a string reason kept. */
 const reportOf = (msg: { ok: unknown; reason?: unknown }): { ok: boolean; reason?: string } => ({
   ok: msg.ok === true,
@@ -304,7 +368,15 @@ function launcherHello(
   if (platform === undefined) return `unknown platform "${String(msg.platform)}"`
   const offered: unknown[] = Array.isArray(msg.surfaces) ? msg.surfaces : []
   const surfaces = SURFACE_NAMES.filter(surface => offered.includes(surface))
-  return { host: msg.host.trim(), platform, surfaces }
+  // CC-1646: kept only as an absolute path; teleport checks it lexically and the launcher on its own disk.
+  const landing = typeof msg.landing === 'string' && path.isAbsolute(msg.landing) ? msg.landing : undefined
+  return { host: msg.host.trim(), platform, surfaces, ...(landing === undefined ? {} : { landing }) }
+}
+
+/** CC-1646: a probe's missing path, kept only when it names one, so a garbled one reads as none. */
+const missingOf = (msg: object): { missing?: HostProbeMissing } => {
+  const missing = (msg as { missing?: unknown }).missing
+  return missing === 'cwd' || missing === 'configDir' ? { missing } : {}
 }
 
 /**
@@ -331,6 +403,19 @@ const optionalPlatform = (hostPlatform: NodeJS.Platform | undefined): { hostPlat
 const nonBlank = (value: unknown): string | undefined =>
   typeof value === 'string' && value.trim() !== '' ? value.trim() : undefined
 
+/** CC-1666: the router's inputs, trimmed; a blank one is no input, as the MCP tool's `present()` reads it. */
+function routeFields(msg: { slice?: unknown; routeOverride?: unknown }): {
+  slice?: string
+  routeOverride?: string
+} {
+  const slice = nonBlank(msg.slice)
+  const routeOverride = nonBlank(msg.routeOverride)
+  return {
+    ...(slice === undefined ? {} : { slice }),
+    ...(routeOverride === undefined ? {} : { routeOverride }),
+  }
+}
+
 /** CC-1206: a real agent name or id is far shorter; the cap keeps a claim from bloating the row. */
 export const CALLER_AGENT_MAX = 64
 
@@ -346,18 +431,21 @@ export const sanitizeCallerAgent = (value: unknown): string | undefined =>
  * Code ancestor of the socket peer. It only ever lowers trust, so its absence proves no human:
  * `env -u AGENT_CHAT_NAME` drops the claim, and a caller detached from its own tree (`setsid`,
  * `nohup … &`, `tmux new -d`, `systemd-run --user`) or a raw socket write from such a process has
- * no Claude Code ancestor. Off Linux and through a forwarded socket there is no peer pid, so only
- * the claim applies. Positive proof of a human is CC-1246.
+ * no Claude Code ancestor. So CC-1246 adds positive proof: with no agent found, the spawn is the
+ * human's only when `humanProofGap` finds none, and otherwise carries the gap as `humanUnproven`.
  */
 const callerAgentOf = (
   conn: Conn,
   msg: { callerAgent?: unknown },
   peer: PeerPorts,
-): { callerAgent?: string } => {
+): Pick<SpawnRequest, 'callerAgent' | 'humanUnproven'> => {
   const claimed = sanitizeCallerAgent(msg.callerAgent)
   if (claimed !== undefined) return { callerAgent: claimed }
-  const pid = claudeCodeAncestor(conn, peer)
-  return pid === undefined ? {} : { callerAgent: `claude-code:${pid}` }
+  const peerPid = peer.peerPid(conn)
+  const agent = claudeCodeAncestorOf(peerPid, peer)
+  if (agent !== undefined) return { callerAgent: `claude-code:${agent}` }
+  const gap = humanProofGap(peerPid, peer)
+  return gap === undefined ? {} : { humanUnproven: gap }
 }
 
 /** CC-1472: a launcher's transcript verdict, kept only when well formed, so a garbled one reads as none. */
@@ -412,14 +500,29 @@ export class SocketServer {
   private readonly hooks = new Map<string, HookWait>()
   /** Each connection's open service asks, for the per-connection cap; dies with the connection. */
   private readonly serviceAsks = new WeakMap<Conn, Set<string>>()
+  /** CC-1728: connections whose last registration sent no protocol, with what they said about their build. */
+  private readonly legacyClients = new WeakMap<Conn, ClientBuild>()
+  /** CC-1728: one notice per host whose launcher build differs from this broker's. */
+  private readonly drift = new LauncherDrift(ownBuildCommit(), {
+    notify: body => void this.core.append({ kind: 'notice', actor: 'agent-chat', target: HUMAN, body }),
+    log: detail => logEvent('host_build_mismatch', detail),
+  })
   /** CC-951: connected host launchers, each dropped with its connection. */
   private readonly hosts = new HostDirectory<Conn>()
   /** CC-1059: each pending remote spawn's requesting connection, the only one that may report on it. */
   private readonly remoteSpawners = new Map<string, Conn>()
+  /** CC-1138: the agent id each connection's `hello` declared; `admits` gates Class 1 and 3 frames on it. */
+  private readonly declared = new DeclaredCallers<Conn>()
   /** CC-1454: keyed sends and resumes by requester and nonce. Memory only: a restart forgets them. */
   private readonly dedupe = new RequestDedupe<KeyedJoiner, KeyedReply>()
   /** CC-1151: runs a kicked job in the broker's env; unset until the daemon attaches it. */
   private jobKick: JobKick | undefined
+  /** TP-4256: agent principals, launch nonces and their baselines. Memory only, so a restart forgets them all. */
+  readonly integrity = new IntegrityLedger((agentId, mismatch) => this.noticeQuarantine(agentId, mismatch))
+  /** TP-4256 A5: re-hashes the launch files the broker wrote, on every check and on a timer. */
+  readonly settingsWatch: SettingsWatch = this.integrity.watch
+  /** TP-4347: set only in `shadow`, where every refusal the ledger would make is written here instead. */
+  private readonly wouldDeny: NoteWouldDeny | undefined
 
   /** `ledgerDb` is the shadow ledger's connection, passed only while `ledgerShadow` is on. */
   constructor(
@@ -441,9 +544,40 @@ export class SocketServer {
     // outlive whoever asked for it, and the semaphore and depth cap need exactly
     // one enforcement point. The anchor comes from the requester's OWN registry
     // entry, so nobody can spawn into a pane they do not hold.
-    this.supervisor = new Supervisor(core, { ...supervisorOptions, hosts: this.hosts })
+    this.wouldDeny =
+      INTEGRITY_MODE === 'shadow'
+        ? wouldDenyWriter(
+            input => core.append(input),
+            agentId => core.agents.get(agentId)?.name,
+          )
+        : undefined
+    this.supervisor = new Supervisor(core, {
+      ...supervisorOptions,
+      hosts: this.hosts,
+      ...(INTEGRITY_MODE === 'off' ? {} : { integrity: this.integrity }),
+      ...(this.wouldDeny === undefined ? {} : { wouldDeny: this.wouldDeny }),
+    })
     this.verifier = ledgerDb && this.lifecycleVerifier(ledgerDb, supervisorOptions.ledger)
+    if (INTEGRITY_MODE !== 'off') this.markIntegrityWired()
     this.closeOrphanedHookRows()
+    this.settingsWatch.start()
+  }
+
+  /**
+   * TP-4341: written once, at the first start that arms launches, `shadow` included: a launch it
+   * armed and an agent later stripped of its nonce must not pass as unarmed at the `enforce` start.
+   * A launch unarmed before it was written by an unwired broker; one changed at or after it had its
+   * nonce stripped.
+   */
+  private markIntegrityWired(): void {
+    if (this.core.events.integrityWiredSince() !== undefined) return
+    this.core.append({
+      kind: 'notice',
+      actor: 'agent-chat',
+      target: 'agent-chat',
+      body: 'the integrity ledger is wired from here on',
+      meta: { event: INTEGRITY_WIRED_SINCE },
+    })
   }
 
   attachJobKick(port: JobKick): void {
@@ -494,6 +628,21 @@ export class SocketServer {
     this.verifier?.start()
   }
 
+  /** CC-1669 S2: called once the socket is listening; `close` stops it with the supervisor. */
+  startIdlePrintWake(): void {
+    this.supervisor.startIdlePrintWake()
+  }
+
+  /** CC-1671 S1: called once the socket is listening; `close` stops it with the supervisor. */
+  startFootprintSampling(): void {
+    this.supervisor.startFootprintSampling()
+  }
+
+  /** CC-1678: called once the socket is listening; `close` stops it with the supervisor. */
+  startMergedRetire(): void {
+    this.supervisor.startMergedRetire()
+  }
+
   /** `/health` and `/api/lifecycle` readings, absent while the ledger shadow is off. */
   lifecycle(): HttpAppOptions['lifecycle'] {
     const verifier = this.verifier
@@ -501,6 +650,7 @@ export class SocketServer {
   }
 
   close(): void {
+    this.settingsWatch.stop()
     this.verifier?.stop()
     this.unwatch()
     this.feed.close()
@@ -518,8 +668,9 @@ export class SocketServer {
     // without being a session, and the socket is 0600, so reaching it at all
     // already means being the user. They hold no registry entry and therefore no
     // anchor, which §5.4 resolves as the new-window fallback rather than an error.
-    const requestedBy = this.core.registry.nameOf(conn) ?? HUMAN
-    const requester = this.core.registry.entryFor(conn)
+    const requester = this.class2RequesterOf(conn)
+    if (isRefusal(requester)) return reply(conn, { t: 'spawn_result', ok: false, reason: requester.refusal })
+    const requestedBy = requester?.name ?? HUMAN
     const anchor = this.core.registry.anchorFor(conn)
     const cwd = resolveSpawnCwd(msg, this.core.registry.cwdFor(conn))
     const observed = this.core.registry.observedFor(conn)
@@ -557,6 +708,7 @@ export class SocketServer {
       ...(typeof msg.task === 'string' && msg.task.trim() !== '' ? { task: msg.task.trim() } : {}),
       ...(typeof msg.workRole === 'string' ? { workRole: msg.workRole } : {}),
       ...(msg.override === 'fix-round' ? { override: msg.override } : {}),
+      ...routeFields(msg),
       ...(msg.tags === undefined ? {} : { tags: msg.tags }),
       ...(msg.subscriptions === undefined ? {} : { subscriptions: msg.subscriptions }),
       // CC-100. The explicit ask is the request's to make; the spawner's own
@@ -564,10 +716,12 @@ export class SocketServer {
       // registration, which the broker observed rather than took on trust. The
       // frame's copy exists for the human at the CLI, who holds no entry to read.
       ...(msg.configDir === undefined ? {} : { configDir: msg.configDir }),
+      ...(typeof msg.account === 'string' && msg.account !== '' ? { account: msg.account } : {}),
       ...(spawnerConfigDir === undefined ? {} : { spawnerConfigDir }),
       // CC-156: an observed Claude session id proves the requester is a session, whose unset var means ~/.claude.
       ...(observed?.claudeSessionId === undefined ? {} : { spawnerIsSession: true }),
       ...(requester?.agentId === undefined ? {} : { parentAgentId: requester.agentId }),
+      ...requesterBindingOf(requester),
       ...(anchor === undefined ? {} : { anchor }),
       ...optionalCallerHost(this.callerHostOf(conn, msg)),
       ...spawnSiteFields(msg),
@@ -603,7 +757,7 @@ export class SocketServer {
     conn: Conn,
     msg: Extract<ClientMessage, { t: 'spawn' }>,
     requestedBy: string,
-  ): Pick<SpawnRequest, 'spawnedAs' | 'callerAgent' | 'launchedBy' | 'launchReason'> {
+  ): Pick<SpawnRequest, 'spawnedAs' | 'callerAgent' | 'humanUnproven' | 'launchedBy' | 'launchReason'> {
     if (requestedBy !== HUMAN) return {}
     const spawnedAs = spawnedAsOf(msg)
     const caller = spawnedAs.spawnedAs === undefined ? callerAgentOf(conn, msg, this.peer) : {}
@@ -793,34 +947,39 @@ export class SocketServer {
 
   /**
    * CC-892: the human moving a live session to another account. Human-only on the same
-   * `isHuman` gate as `teleport_abort`, and the subject is the named session's own registration,
+   * `admits` gate as `teleport_abort`, and the subject is the named session's own registration,
    * read exactly as `teleport` reads its requester's. Decision 381: the target check in
    * `Teleport.begin` is the guard, not a deny rule.
    */
   private async handleAccountMove(
     conn: Conn,
-    msg: Extract<ClientMessage, { t: 'account_move' }>,
+    msg: Extract<ClientMessage, { t: 'account_move' | 'account_move_check' }>,
   ): Promise<void> {
     const name = typeof msg.name === 'string' ? msg.name : 'unnamed'
     const turnedAway = (stage: RefusalStage, reason: string): void =>
       reply(conn, { t: 'teleport_result', ...refused({ name }, stage, reason) })
-    if (!this.isHuman(conn)) {
+    if (!this.admits(conn, msg.t)) {
       this.refuseToSession(conn, 'move a session to another account')
-      return turnedAway('account', 'moving a session to another account is the human’s call')
+      const hint = this.refusalHint(conn, msg.t)
+      return turnedAway('account', `moving a session to another account is the human’s call${hint}`)
     }
     if (typeof msg.to !== 'string' || (msg.force !== undefined && typeof msg.force !== 'boolean'))
       return turnedAway('preflight', 'account_move needs a "to" account and a boolean "force"')
+    const source = 'source' in msg ? msg.source : undefined
+    if (source !== undefined && source !== ACCOUNT_MOVE_GUARD)
+      return turnedAway('preflight', `account_move "source" may only be "${ACCOUNT_MOVE_GUARD}"`)
     const { registry } = this.core
     const target = registry.connFor(name)
     const entry = target === undefined ? undefined : registry.entryFor(target)
     if (target === undefined || entry?.agentId === undefined)
       return turnedAway('identity', `no live session with a durable identity is named "${name}"`)
-    const outcome = await this.supervisor.teleport({
-      subject: this.teleportSubject(target, { ...entry, agentId: entry.agentId }),
-      handoff: '',
-      reason: 'account',
-      account: { to: msg.to, by: HUMAN, ...(msg.force === true ? { force: true } : {}) },
-    })
+    const subject = this.teleportSubject(target, { ...entry, agentId: entry.agentId })
+    const by = source === ACCOUNT_MOVE_GUARD ? ACCOUNT_GUARD : HUMAN
+    const account = { to: msg.to, by, ...(msg.force === true ? { force: true } : {}) }
+    // CC-1592: answered before teleport is reached, so a dry run records no handoff and ends nothing.
+    if (msg.t === 'account_move_check')
+      return replyTeleport(conn, this.supervisor.checkAccountMove(subject, account))
+    const outcome = await this.supervisor.teleport({ subject, handoff: '', reason: 'account', account })
     replyTeleport(conn, outcome)
   }
 
@@ -847,15 +1006,70 @@ export class SocketServer {
    * adversarial co-resident process. See `profiles.ts` for the other half:
    * denying the builtin profiles' own `Bash` the ability to invoke these CLI
    * verbs at all, which is what actually stops the common case.
+   *
+   * CC-1138 narrows "no registration" to "no registration and no `hello` id": a CLI run
+   * from an agent's own process tree declares `AGENT_CHAT_AGENT_ID` and is not the human.
+   * A Class 1 frame is refused from it outright. A Class 3 frame is accepted from it only
+   * when `subject`, the agent the frame speaks for, is the declared agent. The hello is
+   * self-declared, so `env -u` still reads as the human; the bar is the same as above.
    */
-  private isHuman(conn: Conn): boolean {
-    return this.core.registry.nameOf(conn) === undefined
+  private admits(conn: Conn, t: ClientMessage['t'], subject?: string): boolean {
+    const caller = this.callerOf(conn)
+    if (caller.kind === 'human') return true
+    if (caller.kind === 'session' || classOf(t) !== 3) return false
+    return 'name' in caller && caller.name === subject
   }
 
-  /** Record that a session reached for an action only the human may take. */
+  /** Record that a session or a declared agent reached for an action only the human may take. */
   private refuseToSession(conn: Conn, action: string): void {
-    const name = this.core.registry.nameOf(conn) ?? '?'
-    this.core.append({ kind: 'verdict_refused', actor: name, body: `a session tried to ${action}` })
+    const caller = this.callerOf(conn)
+    if (caller.kind !== 'declared') {
+      const name = this.core.registry.nameOf(conn) ?? '?'
+      this.core.append({ kind: 'verdict_refused', actor: name, body: `a session tried to ${action}` })
+      return
+    }
+    this.core.append({
+      kind: 'verdict_refused',
+      actor: 'name' in caller ? caller.name : '?',
+      body: `an agent's process tried to ${action}`,
+      meta: { declared_agent_id: caller.agentId },
+    })
+  }
+
+  /** CC-1138: the sentence a refusal's reason gains for a declared agent; nothing for a session. */
+  private refusalHint(conn: Conn, t: ClientMessage['t']): string {
+    if (this.callerOf(conn).kind !== 'declared') return ''
+    return classOf(t) === 3
+      ? '. This connection declared an agent id, so it may send this frame only for that agent'
+      : '. This connection declared an agent id (AGENT_CHAT_AGENT_ID), so it is not the human: ' +
+          'run the verb from a plain shell, not an agent’s pane'
+  }
+
+  /** The session's registered name, or a known declared agent's; undefined for the human or an unknown id. */
+  private nameOfCaller(conn: Conn): string | undefined {
+    const caller = this.callerOf(conn)
+    if (caller.kind === 'session') return this.core.registry.nameOf(conn)
+    return caller.kind === 'declared' && 'name' in caller ? caller.name : undefined
+  }
+
+  /** CC-1138: a registered connection is its session; otherwise the `hello`, if any, decides. */
+  callerOf(conn: Conn): Caller {
+    if (this.core.registry.nameOf(conn) !== undefined) return { kind: 'session' }
+    const agentId = this.declared.idOf(conn)
+    if (agentId === undefined) return { kind: 'human' }
+    return { kind: 'declared', ...resolveDeclared(agentId, id => this.core.agents.get(id)) }
+  }
+
+  /** CC-1138: the declaration `callerOf` reads, logged once per connection. */
+  private handleHello(conn: Conn, rawId: unknown): void {
+    const agentId = declaredIdOf(rawId)
+    if (agentId === undefined || !this.declared.declare(conn, agentId)) return
+    const declared = resolveDeclared(agentId, id => this.core.agents.get(id))
+    logEvent('caller_declared', {
+      agentId,
+      ...('name' in declared ? { name: declared.name } : { unknown: true }),
+      registered: this.core.registry.nameOf(conn) ?? null,
+    })
   }
 
   /**
@@ -866,16 +1080,18 @@ export class SocketServer {
    * A REGISTERED connection is a session, and no session may cancel a shutdown
    * (its own or anyone's): a descendant suppressing its predecessor's veto would
    * make the human's 30 seconds a formality. What is left is the human at the
-   * CLI. No MCP tool exposes this frame. See `isHuman` for what this check does
+   * CLI. No MCP tool exposes this frame. See `admits` for what this check does
    * and does not guarantee.
    */
   private handleTeleportAbort(conn: Conn, name: string): void {
-    if (!this.isHuman(conn)) {
+    if (!this.admits(conn, 'teleport_abort')) {
       this.refuseToSession(conn, 'cancel a teleport countdown')
       return reply(conn, {
         t: 'teleport_result',
         ok: false,
-        reason: 'aborting a teleport is the human’s call; a session cannot cancel a countdown',
+        reason:
+          'aborting a teleport is the human’s call; a session cannot cancel a countdown' +
+          this.refusalHint(conn, 'teleport_abort'),
       })
     }
     const result = this.supervisor.abortTeleport(name)
@@ -887,15 +1103,18 @@ export class SocketServer {
     })
   }
 
-  /** CC-1545: from the supervisor's CLI socket only, so no session can put words in another's spawner notice. */
+  /**
+   * CC-1545: from the supervisor's CLI socket only, so no session can put words in another's spawner
+   * notice. CC-1138: a declared agent may report only the cap of the session its `hostPid` names.
+   */
   private handleCodexWakeCapped(conn: Conn, msg: Extract<ClientMessage, { t: 'codex_wake_capped' }>): void {
-    if (!this.isHuman(conn)) {
+    if (!this.admits(conn, msg.t, this.core.registry.nameOnHost(msg.hostPid, msg.host))) {
       this.refuseToSession(conn, 'report a Codex wake cap')
       return reply(conn, {
         t: 'send_result',
         ok: false,
         recipients: [],
-        reason: 'a wake cap is reported by agent-chat codex run, not by a session',
+        reason: `a wake cap is reported by agent-chat codex run, not by a session${this.refusalHint(conn, msg.t)}`,
       })
     }
     reply(conn, noticeWakeCapped(this.core, msg))
@@ -936,27 +1155,38 @@ export class SocketServer {
   private handleHostHello(conn: Conn, msg: Extract<ClientMessage, { t: 'host_hello' }>): void {
     const nonce = this.hosts.takeNonce(conn)
     if (this.refuseSessionLauncher(conn)) return
-    const machines = Object.values(resolveMachines())
+    const machines = Object.values(knownMachineAliases())
     const hello = launcherHello(msg, machines)
     if (typeof hello === 'string') return reply(conn, { t: 'host_hello_result', ok: false, reason: hello })
-    const refusal = this.enforcedProofRefusal(hello.host, msg.proof, nonce)
+    const verdict = proofRefusal(hello.host, msg.proof, nonce, brokerKeyFor)
+    const refusal = this.enforcedProofRefusal(hello.host, msg.proof, verdict)
     const result =
       refusal === undefined
-        ? this.hosts.hello(conn, hello, frame => reply(conn, frame))
+        ? this.hosts.hello(conn, hello, frame => reply(conn, frame), verdict === undefined)
         : { ok: false, reason: refusal }
     if (!result.ok) logEvent('host_launcher_refused', { host: hello.host, reason: result.reason })
-    reply(conn, { t: 'host_hello_result', ...result })
+    if (result.ok) this.drift.hello(hello.host, typeof msg.commit === 'string' ? msg.commit : undefined)
+    const brokerCommit = ownBuildCommit()
+    reply(conn, {
+      t: 'host_hello_result',
+      ...result,
+      ...(brokerCommit === undefined ? {} : { brokerCommit }),
+    })
   }
 
   /**
    * CC-1063: with `hostProof` off (the default until launchers answer the challenge), a hello without a
    * proof is accepted as before, and a bad proof is logged and accepted, so the check can be watched live.
+   * `verdict` is `proofRefusal` over the hello's one nonce; off still records it, and routing reads it (CC-1331).
    */
-  private enforcedProofRefusal(host: string, proof: unknown, nonce: string | undefined): string | undefined {
+  private enforcedProofRefusal(
+    host: string,
+    proof: unknown,
+    verdict: string | undefined,
+  ): string | undefined {
     const enforced = resolveHostProofMode() === 'enforce'
     if (!enforced && proof === undefined) return undefined
-    const refusal = proofRefusal(host, proof, nonce, brokerKeyFor)
-    if (enforced || refusal === undefined) return refusal
+    if (enforced || verdict === undefined) return verdict
     logEvent('host_launcher_refused', { host, reason: 'proof-invalid (not enforced)' })
     return undefined
   }
@@ -1033,6 +1263,42 @@ export class SocketServer {
   }
 
   /**
+   * CC-1728: refuse a client below the broker's minimum protocol by name, and
+   * remember one that sent none so its registration failures can say it may be skew.
+   */
+  private refuseOldProtocol(conn: Conn, msg: Extract<ClientMessage, { t: 'register' | 'readopt' }>): boolean {
+    const client: ClientBuild = { protocol: msg.protocol, build: msg.build, host: msg.host }
+    if (msg.protocol === undefined) this.legacyClients.set(conn, client)
+    else this.legacyClients.delete(conn)
+    const refusal = protocolRefusal(client)
+    if (refusal === undefined) return false
+    logEvent('protocol_refused', { client: msg.protocol, build: msg.build, host: msg.host })
+    reply(conn, { t: 'register_result', ok: false, reason: refusal, code: PROTOCOL_TOO_OLD })
+    return true
+  }
+
+  private skewHint(conn: Conn): string {
+    const legacy = this.legacyClients.get(conn)
+    return legacy === undefined ? '' : legacyClientHint(legacy)
+  }
+
+  /** Only the "you are not on the bus" refusal is annotated; a legacy client's other failures are its own. */
+  private withSkewHint(conn: Conn, reason: string): string {
+    return reason === 'not registered' ? reason + this.skewHint(conn) : reason
+  }
+
+  private failedRegistration(
+    conn: Conn,
+    result: { ok: boolean; reason?: string },
+  ): Extract<ServerMessage, { t: 'register_result' }> {
+    return {
+      t: 'register_result',
+      ...result,
+      reason: (result.reason ?? 'registration failed') + this.skewHint(conn),
+    }
+  }
+
+  /**
    * Put a returning session back on the bus under the name it already held.
    *
    * The name comes from the LOG, never from the request — `bySession` matches
@@ -1075,7 +1341,8 @@ export class SocketServer {
     // CC-1492: dropped, a garbled host would resume locally, against a transcript nobody asked about.
     if (msg.host !== undefined && typeof msg.host !== 'string')
       return reply(conn, { t: 'spawn_result', ok: false, reason: 'resume host must be a machine name' })
-    const requester = this.core.registry.entryFor(conn)
+    const requester = this.class2RequesterOf(conn)
+    if (isRefusal(requester)) return reply(conn, { t: 'spawn_result', ok: false, reason: requester.refusal })
     const anchor = this.core.registry.anchorFor(conn)
     const source = wakeSource(msg.source)
     const host = nonBlank(msg.host)
@@ -1084,26 +1351,47 @@ export class SocketServer {
       requestedBy: requester?.name ?? HUMAN,
       ...(anchor === undefined ? {} : { anchor }),
       ...(requester?.agentId === undefined ? {} : { requesterAgentId: requester.agentId }),
+      ...requesterBindingOf(requester),
       ...(msg.surface === undefined ? {} : { surface: msg.surface }),
       ...(msg.message === undefined ? {} : { message: msg.message }),
       ...(source === undefined ? {} : { source }),
       ...(msg.remoteControl === undefined ? {} : { remoteControl: msg.remoteControl }),
-      ...(requester === undefined ? launchFieldsOf(msg) : {}),
+      // TP-4256 A3: the same proof a spawn needs, since a human resume clears a quarantine.
+      ...(requester === undefined ? { ...launchFieldsOf(msg), ...callerAgentOf(conn, msg, this.peer) } : {}),
     })
     reply(conn, { t: 'spawn_result', ...outcome })
   }
 
   private async handleSurface(conn: Conn, name: string): Promise<void> {
     const anchor = this.core.registry.anchorFor(conn)
-    const requester = this.core.registry.entryFor(conn)
+    const requester = this.class2RequesterOf(conn)
+    if (isRefusal(requester)) return replySwitch(conn, { ok: false, reason: requester.refusal })
     const outcome = await this.supervisor.switchSurface({
       name,
       to: 'interactive',
       requestedBy: requester?.name ?? HUMAN,
       ...(anchor === undefined ? {} : { anchor }),
       ...(requester?.agentId === undefined ? {} : { requesterAgentId: requester.agentId }),
+      ...requesterBindingOf(requester),
     })
     replySwitch(conn, outcome)
+  }
+
+  /** CC-1138 e: who `conn`'s Class 2 frame asks as; see `class2RequesterOf`. */
+  private class2RequesterOf(conn: Conn): Class2Asker {
+    const claimable = (agentId: string, name: string) => this.core.claimable(agentId, name).ok
+    return class2RequesterOf(this.core.registry.entryFor(conn), this.callerOf(conn), claimable)
+  }
+
+  /** CC-1138: the requester's id and binding, for the ownership rule. */
+  private ownershipOf(requester: Class2Requester | undefined): {
+    requesterAgentId?: string
+    requesterBinding?: IdentityBinding
+  } {
+    return {
+      ...(requester?.agentId === undefined ? {} : { requesterAgentId: requester.agentId }),
+      ...requesterBindingOf(requester),
+    }
   }
 
   /** CC-1505: a switch that throws answers the caller; left unhandled, the rejection ended the broker. */
@@ -1217,7 +1505,7 @@ export class SocketServer {
       recipients: result.recipients,
       results: result.results,
       ...(result.msgId === undefined ? {} : { msgId: result.msgId }),
-      ...(result.reason === undefined ? {} : { reason: result.reason }),
+      ...(result.reason === undefined ? {} : { reason: this.withSkewHint(conn, result.reason) }),
       ...(result.suppressLive || (result.deliveries.length > 0 && result.deliveries.every(d => !d.live))
         ? { held: true }
         : {}),
@@ -1379,15 +1667,17 @@ export class SocketServer {
    * session's question and have it delivered as `from: HUMAN` — the single
    * cheapest forgery found, since it needs nothing but a frame on a connection
    * the caller already legitimately holds. No MCP tool exposes `answer`, so a
-   * model reaches this only by talking to the socket directly; see `isHuman`.
+   * model reaches this only by talking to the socket directly; see `admits`.
    */
   private handleAnswer(conn: Conn, msgId: string, text: string, channel: unknown = 'cli'): void {
-    if (!this.isHuman(conn)) {
+    if (!this.admits(conn, 'answer')) {
       this.refuseToSession(conn, 'answer a queue item')
       return reply(conn, {
         t: 'answer_result',
         ok: false,
-        reason: 'answering is the human’s call; a session cannot answer on the human’s behalf',
+        reason:
+          'answering is the human’s call; a session cannot answer on the human’s behalf' +
+          this.refusalHint(conn, 'answer'),
       })
     }
     if (!isAnswerChannel(channel)) {
@@ -1442,17 +1732,20 @@ export class SocketServer {
    * AUTHOR may withdraw its own request — declining someone else's is still
    * human-only. CC-22's adversarial review found neither check present: any
    * registered session could silently dismiss any other session's pending item,
-   * including one still waiting on human review.
+   * including one still waiting on human review. CC-1138: a declared agent is its
+   * declared name here, so it too may withdraw its own item and nobody else's.
    */
   private handleDismiss(conn: Conn, msgId: string): void {
     const author = this.core.events.authorOf(msgId)
-    const caller = this.core.registry.nameOf(conn)
-    if (!this.isHuman(conn) && caller !== author) {
+    const caller = this.nameOfCaller(conn)
+    if (!this.admits(conn, 'dismiss') && (caller === undefined || caller !== author)) {
       this.refuseToSession(conn, 'dismiss another session’s queue item')
       return reply(conn, {
         t: 'answer_result',
         ok: false,
-        reason: 'dismissing someone else’s item is the human’s call; a session may withdraw its own',
+        reason:
+          'dismissing someone else’s item is the human’s call; a session may withdraw its own' +
+          this.refusalHint(conn, 'dismiss'),
       })
     }
     const result = this.core.dismiss(msgId)
@@ -1467,16 +1760,18 @@ export class SocketServer {
   /**
    * The human's approval, and the second half of what makes the marker
    * unforgeable AGAINST A SESSION USING ITS OWN CONNECTION — the first being
-   * that no message shape carries the field itself. See `isHuman` for what this
+   * that no message shape carries the field itself. See `admits` for what this
    * check does and does not guarantee against a more determined bypass.
    */
   private handleEndorseApprove(conn: Conn, msgId: string, approval: EndorseApproval): void {
-    if (!this.isHuman(conn)) {
+    if (!this.admits(conn, 'endorse_approve')) {
       this.refuseToSession(conn, 'endorse a message')
       return reply(conn, {
         t: 'answer_result',
         ok: false,
-        reason: 'endorsing is the human’s call; a session cannot endorse its own message or a peer’s',
+        reason:
+          'endorsing is the human’s call; a session cannot endorse its own message or a peer’s' +
+          this.refusalHint(conn, 'endorse_approve'),
       })
     }
     const result = this.core.endorse(msgId, approval)
@@ -1493,8 +1788,8 @@ export class SocketServer {
    * The guard is the load-bearing part of this verb, not an addition to it: an
    * agent that could reach this frame could grant itself or a peer any tool
    * call the human never approved, which is docs/ideas.md R1 and is declined.
-   * Same `isHuman` gate as `endorse_approve` and `teleport_abort`, with the
-   * same limits — see `isHuman`.
+   * Same `admits` gate as `endorse_approve` and `teleport_abort`, with the
+   * same limits — see `admits`.
    *
    * The verdict goes to the prompting session ALONE, because `request_id` is
    * meaningful only in the process whose dialog is open. Nothing is retried and
@@ -1502,59 +1797,91 @@ export class SocketServer {
    * answer wins, so a late verdict is discarded there rather than here.
    */
   private handleApprovePermission(conn: Conn, msgId: string, behavior: PermissionBehavior): void {
-    if (!this.isHuman(conn)) {
+    if (!this.admits(conn, 'approve_permission')) {
       this.refuseToSession(conn, 'answer a permission prompt')
       return reply(conn, {
         t: 'answer_result',
         ok: false,
         reason:
           'answering a permission prompt is the human’s call; no session may grant a tool call, ' +
-          'its own or a peer’s',
+          'its own or a peer’s' +
+          this.refusalHint(conn, 'approve_permission'),
       })
     }
-    const { core } = this
-    const request = core.events.openApproval(msgId)
+    reply(conn, { t: 'answer_result', ...this.permissionVerdict(msgId, behavior) })
+  }
+
+  /**
+   * The one permission arbiter, shared by the socket's `approve_permission` and
+   * the owner-console HTTP route (TP-1989). Who may reach it is the caller's
+   * check; whether the prompt is still open is this one's, so a second verdict
+   * loses here whichever channel sent it. `channel` labels the resolution row
+   * and the log line for audit and changes no check.
+   */
+  permissionVerdict(msgId: string, behavior: PermissionBehavior, channel?: string): VerdictResult {
+    const request = this.core.events.openApproval(msgId)
     if (!request) {
-      return reply(conn, {
-        t: 'answer_result',
+      return {
         ok: false,
         reason: `${msgId} is not an open permission prompt — it may have been answered already, or aged out`,
-      })
+      }
     }
-    if (request.source === 'hook') return this.answerHook(conn, msgId, request.toolName, behavior)
-    const target = core.registry.connFor(request.session)
+    if (request.source === 'hook') return this.answerHook(msgId, request.toolName, behavior, channel)
+    return this.answerSession(msgId, request, behavior, channel)
+  }
+
+  /** The verdict on a channel-raised row goes to the prompting session ALONE; see `handleApprovePermission`. */
+  private answerSession(
+    msgId: string,
+    request: Extract<OpenApproval, { source: 'channel' }>,
+    behavior: PermissionBehavior,
+    channel: string | undefined,
+  ): VerdictResult {
+    const target = this.core.registry.connFor(request.session)
     if (!target) {
-      return reply(conn, {
-        t: 'answer_result',
+      return {
         ok: false,
         reason: `${request.session} is no longer connected, so its prompt cannot be answered from here`,
-      })
+      }
     }
-    core.append({ kind: 'resolution', actor: HUMAN, ref: msgId, body: behavior })
+    this.core.append({ kind: 'resolution', actor: HUMAN, ref: msgId, body: behavior, ...auditMeta(channel) })
     reply(target, { t: 'permission_verdict', requestId: request.requestId, behavior })
-    core.registry.setAwaitingApproval(target, false)
-    logEvent('permission_verdict', { msgId, to: request.session, tool: request.toolName, behavior })
-    reply(conn, {
-      t: 'answer_result',
-      ok: true,
-      reason: `${request.toolName} ${behavior} sent to ${request.session}`,
+    this.core.registry.setAwaitingApproval(target, false)
+    logEvent('permission_verdict', {
+      msgId,
+      to: request.session,
+      tool: request.toolName,
+      behavior,
+      ...(channel === undefined ? {} : { channel }),
     })
+    return { ok: true, reason: `${request.toolName} ${behavior} sent to ${request.session}` }
   }
 
   /** The verdict on a hook-raised row goes to the hook's own connection; the session's MCP server never asked. */
-  private answerHook(conn: Conn, msgId: string, toolName: string, behavior: PermissionBehavior): void {
+  private answerHook(
+    msgId: string,
+    toolName: string,
+    behavior: PermissionBehavior,
+    channel: string | undefined,
+  ): VerdictResult {
     const wait = this.hooks.get(msgId)
     if (!wait) {
-      return reply(conn, {
-        t: 'answer_result',
+      return {
         ok: false,
         reason: `${msgId} has no hook waiting on it any more, so the verdict has nowhere to go`,
-      })
+      }
     }
-    this.core.append({ kind: 'resolution', actor: HUMAN, ref: msgId, body: behavior })
+    this.core.append({ kind: 'resolution', actor: HUMAN, ref: msgId, body: behavior, ...auditMeta(channel) })
     this.settleHook(msgId, behavior)
-    logEvent('permission_verdict', { msgId, to: wait.session, tool: toolName, behavior, source: 'hook' })
-    reply(conn, { t: 'answer_result', ok: true, reason: `${toolName} ${behavior} sent to ${wait.session}` })
+    logEvent('permission_verdict', {
+      msgId,
+      to: wait.session,
+      tool: toolName,
+      behavior,
+      source: 'hook',
+      ...(channel === undefined ? {} : { channel }),
+    })
+    return { ok: true, reason: `${toolName} ${behavior} sent to ${wait.session}` }
   }
 
   /** Release a waiting hook with `behavior`, if one is waiting on `msgId`. The row is closed by the caller. */
@@ -1573,15 +1900,17 @@ export class SocketServer {
    * Only from an UNREGISTERED connection. The hook never registers, so it holds no
    * name to send or spawn with; a registered session is refused because it would be
    * using its own connection to file a prompt under whatever `session` it typed.
+   * CC-1138: a hook that declared an agent id files only under that agent's name.
    */
   private handlePermissionHook(conn: Conn, msg: Extract<ClientMessage, { t: 'permission_hook' }>): void {
-    if (!this.isHuman(conn)) {
+    if (!this.admits(conn, msg.t, msg.session)) {
       this.refuseToSession(conn, 'raise a permission prompt through the hook frame')
       return reply(conn, {
         t: 'permission_hook_result',
         ok: false,
         reason:
-          'permission_hook comes from a PermissionRequest hook, which never registers; a session cannot send it',
+          'permission_hook comes from a PermissionRequest hook, which never registers; a session cannot send it' +
+          this.refusalHint(conn, msg.t),
       })
     }
     const { core } = this
@@ -1611,12 +1940,14 @@ export class SocketServer {
     conn: Conn,
     msg: Extract<ClientMessage, { t: 'permission_self_granted' }>,
   ): void {
-    if (!this.isHuman(conn)) {
+    if (!this.admits(conn, msg.t, msg.session)) {
       this.refuseToSession(conn, 'record a self-granted permission')
       return reply(conn, {
         t: 'permission_hook_result',
         ok: false,
-        reason: 'permission_self_granted comes from a PermissionRequest hook; a session cannot send it',
+        reason:
+          'permission_self_granted comes from a PermissionRequest hook; a session cannot send it' +
+          this.refusalHint(conn, msg.t),
       })
     }
     const refusal = selfGrantFrameRefusal(msg as unknown as Record<string, unknown>)
@@ -1681,17 +2012,95 @@ export class SocketServer {
    * with `ask`, under its own name and budget. The label is not vouched for.
    */
   private handleServiceAsk(conn: Conn, msg: Extract<ClientMessage, { t: 'service_ask' }>): void {
-    if (!this.isHuman(conn)) {
+    if (!this.admits(conn, msg.t)) {
       this.refuseToSession(conn, 'ask the human through the service_ask frame')
       return reply(conn, {
         t: 'service_ask_result',
         ok: false,
-        reason: 'service_ask is for processes that never register; a session asks with ask',
+        reason:
+          'service_ask is for processes that never register; a session asks with ask' +
+          this.refusalHint(conn, msg.t),
       })
     }
     const held = this.serviceAsks.get(conn) ?? new Set<string>()
     this.serviceAsks.set(conn, held)
     reply(conn, { t: 'service_ask_result', ...fileServiceAsk(this.core, msg, held) })
+  }
+
+  /**
+   * TP-4256, Class 4: the launch nonce is the guard, so any connection may send it. A malformed
+   * frame denies without touching the ledger; a changed file denies, and the ledger files one owner
+   * notice on the check that quarantines the agent.
+   */
+  private handleIntegrityCheck(conn: Conn, msg: Extract<ClientMessage, { t: 'integrity_check' }>): void {
+    const refusal = integrityFrameRefusal(msg as unknown as Record<string, unknown>)
+    if (refusal !== undefined) return reply(conn, { t: 'integrity_result', ok: false, reason: refusal })
+    this.settingsWatch.sweep()
+    const result = this.integrity.check(msg.nonce, msg.session, msg.records)
+    if (!result.ok && this.wouldDeny !== undefined)
+      this.wouldDeny({
+        agentId: this.integrity.agentOf(msg.nonce) ?? '',
+        reason: verdictReason(result),
+        call: 'hook',
+      })
+    if (result.ok || this.wouldDeny !== undefined) return reply(conn, { t: 'integrity_result', ok: true })
+    if (result.reason === 'no baseline')
+      return reply(conn, { t: 'integrity_result', ok: false, reason: result.reason })
+    reply(conn, {
+      t: 'integrity_result',
+      ok: false,
+      reason: result.reason,
+      file: result.file,
+      field: result.field,
+    })
+  }
+
+  /**
+   * TP-4256 A3, Class 4: the sweep runs first, so a launch file changed since the last tick (a
+   * plan.json that drops `--settings`) latches before the verdict is read. The ledger is consulted
+   * before the caller's path: an agent it knows is always answered by `verdict`.
+   */
+  private handleIntegrityRelaunch(conn: Conn, msg: { agentId?: unknown; agentDir?: unknown }): void {
+    const t = 'integrity_relaunch_result'
+    if (typeof msg.agentId !== 'string' || typeof msg.agentDir !== 'string')
+      return reply(conn, { t, ok: false, reason: 'malformed integrity_relaunch' })
+    this.settingsWatch.sweep()
+    if (!this.integrity.knows(msg.agentId) && offBrokerDir(msg.agentId, msg.agentDir))
+      return reply(conn, { t, ok: true, offBroker: true })
+    const verdict = this.integrity.verdict(msg.agentId)
+    if (!verdict.ok && this.wouldDeny !== undefined)
+      this.wouldDeny({ agentId: msg.agentId, reason: verdictReason(verdict), call: 'relaunch' })
+    if (verdict.ok || this.wouldDeny !== undefined) return reply(conn, { t, ok: true })
+    if (verdict.reason === 'no baseline') return reply(conn, { t, ok: false, reason: verdict.reason })
+    reply(conn, { t, ok: false, reason: verdict.reason, file: verdict.file, field: verdict.field })
+  }
+
+  /**
+   * Appended as the broker, like `noteBuildMismatch`: `enqueueForHuman` needs a registered sender and
+   * answers with `send_result`, and the hook is neither.
+   */
+  private noticeQuarantine(agentId: string, mismatch: { file: string; field: string }): void {
+    const agent = this.core.agents.get(agentId)?.name ?? agentId
+    logEvent('integrity_quarantine', { agent, agentId, file: mismatch.file, field: mismatch.field })
+    // TP-4347: a shadow latch files no owner notice; the refusal it leads to is the would_deny row.
+    if (INTEGRITY_MODE === 'shadow') return
+    this.core.append({
+      kind: 'notice',
+      actor: 'agent-chat',
+      target: HUMAN,
+      body:
+        `${agent}: ${mismatch.file} changed (${mismatch.field}) between two tool calls. A later shell ` +
+        'sources it, so every later Bash, Edit and Write call of this agent and its children is denied, ' +
+        'whatever it relaunches as. Nothing was restored. Inspect the file, then your own ' +
+        '`agent-chat agent resume` re-baselines.',
+      meta: {
+        event: INTEGRITY_QUARANTINE,
+        agent,
+        agent_id: agentId,
+        file: mismatch.file,
+        field: mismatch.field,
+      },
+    })
   }
 
   /** CC-169: a pure read like `activity`; an unknown `after` is an error, never a replay from row 0. */
@@ -1748,16 +2157,18 @@ export class SocketServer {
    * check instead of none at all. CC-22's adversarial review found this had
    * NONE: any connection, registered or not, could forge `from: HUMAN` AND
    * override do-not-disturb, with no CLI or endorsement flow involved. See
-   * `isHuman` for what the fix below does and does not guarantee.
+   * `admits` for what the fix below does and does not guarantee.
    */
   private handleHumanSend(conn: Conn, to: string, text: string, source?: WakeSource): void {
-    if (!this.isHuman(conn)) {
+    if (!this.admits(conn, 'human_send')) {
       this.refuseToSession(conn, 'send a message as the human')
       return reply(conn, {
         t: 'send_result',
         ok: false,
         recipients: [],
-        reason: 'sending as the human is the human’s call; a session cannot speak with that authority',
+        reason:
+          'sending as the human is the human’s call; a session cannot speak with that authority' +
+          this.refusalHint(conn, 'human_send'),
       })
     }
     const { core } = this
@@ -1769,6 +2180,9 @@ export class SocketServer {
       if (held?.ok) return replyHeld(conn, to, held.msgId)
       return this.failHumanSend(conn, to, held?.reason)
     }
+    const pushHold = source === undefined ? undefined : core.registry.pushHold(to)
+    if (source !== undefined && pushHold !== undefined)
+      return this.holdAutomatedWake(conn, { to, text, source, pushHold })
     const { msgId } = core.append({
       kind: 'message',
       actor: HUMAN,
@@ -1788,6 +2202,38 @@ export class SocketServer {
     })
     logEvent('route', { kind: 'message', msgId, from: HUMAN, to, delivered: true, recipients: [to] })
     reply(conn, { t: 'send_result', ok: true, msgId, recipients: [to] })
+  }
+
+  /**
+   * CC-1550: a watchdog, Shepherd or console wake is not the owner typing, so it does not
+   * override a retired or parked session's push hold. It waits in the inbox, and its row
+   * does not count as the owner's word to a park teleport's successor.
+   */
+  private holdAutomatedWake(
+    conn: Conn,
+    wake: { to: string; text: string; source: WakeSource; pushHold: string },
+  ): void {
+    const { to, text, source, pushHold } = wake
+    const { msgId } = this.core.append({
+      kind: 'message',
+      actor: HUMAN,
+      target: to,
+      body: text,
+      meta: { source, push_hold: pushHold },
+    })
+    logEvent('route', { kind: 'message', msgId, from: HUMAN, to, delivered: false, held: pushHold })
+    const reason =
+      `"${to}" is ${pushHold}, so this ${source} wake is kept in its inbox and not pushed; ` +
+      'do not resend it.'
+    reply(conn, {
+      t: 'send_result',
+      ok: true,
+      held: true,
+      msgId,
+      recipients: [to],
+      results: [{ name: to, status: 'held', reason }],
+      reason,
+    })
   }
 
   /**
@@ -1862,7 +2308,45 @@ export class SocketServer {
       code: 'not_registered',
       reason:
         `the broker has no registration for this connection, so "${msg.t}" was refused. ` +
-        'If you hold an identity, register again — nothing about your session has to restart.',
+        'If you hold an identity, register again — nothing about your session has to restart.' +
+        this.skewHint(conn),
+    })
+  }
+
+  private handleInbox(
+    name: string | undefined,
+    msg: Extract<ClientMessage, { t: 'inbox' }>,
+  ): Extract<ServerMessage, { t: 'inbox_result' }> {
+    const result =
+      msg.after !== undefined
+        ? this.inboxAfter(name, msg.after, msg.limit)
+        : { t: 'inbox_result' as const, messages: name ? this.core.events.inboxFor(name, msg.limit) : [] }
+    if (name === undefined) return result
+    const messages = this.markShown(name, result.messages)
+    this.logInboxRead(name, messages)
+    return { ...result, messages }
+  }
+
+  /** CC-1486: a replay is a log, so a message the inbox hook already showed is marked, never dropped. */
+  private markShown(name: string, messages: DeliveredMessage[]): DeliveredMessage[] {
+    if (messages.length === 0) return messages
+    const oldest = Math.min(...messages.map(m => m.at))
+    const shown = this.core.events.shownMsgIds(
+      name,
+      messages.map(m => m.msgId),
+      oldest,
+    )
+    return messages.map(m => (shown.has(m.msgId) ? { ...m, shown: true } : m))
+  }
+
+  /** CC-1680: one receipt per read that returned records, so "how long did it wait" is a query. */
+  private logInboxRead(reader: string, messages: DeliveredMessage[]): void {
+    if (messages.length === 0) return
+    const oldest = Math.min(...messages.map(m => m.at))
+    this.core.append({
+      kind: 'inbox_read',
+      actor: reader,
+      meta: { msgIds: messages.map(m => m.msgId).join(','), waitMs: String(Date.now() - oldest) },
     })
   }
 
@@ -1912,7 +2396,7 @@ export class SocketServer {
     this.hintUnregistered(conn, msg)
     switch (msg.t) {
       case 'register': {
-        if (this.refuseLauncherRegister(conn)) return
+        if (this.refuseLauncherRegister(conn) || this.refuseOldProtocol(conn, msg)) return
         // Closing the displaced socket is what makes a takeover final: leaving it
         // open would let the predecessor keep writing under a name it no longer
         // holds. `end` rather than `destroy` so the fatal frame is flushed first
@@ -1927,14 +2411,14 @@ export class SocketServer {
           ),
         )
         if (result.ok) this.noteBuildMismatch(msg.name, msg.build)
-        reply(conn, { t: 'register_result', ...result })
+        reply(conn, result.ok ? { t: 'register_result', ...result } : this.failedRegistration(conn, result))
         if (result.ok) core.deliverStranded(msg.name)
         if (result.ok && dark !== undefined) core.deliverHeld(msg.name, dark)
         if (result.ok) this.showUndeliveredHandoff(msg, returning)
         return
       }
       case 'readopt':
-        if (this.refuseLauncherRegister(conn)) return
+        if (this.refuseLauncherRegister(conn) || this.refuseOldProtocol(conn, msg)) return
         return this.handleReadopt(conn, msg)
       case 'status':
         return reply(conn, {
@@ -1973,11 +2457,8 @@ export class SocketServer {
         return this.handleEndorseRequest(conn, msg)
       case 'endorse_approve':
         return this.handleEndorseApprove(conn, msg.msgId, { text: msg.text, to: msg.to })
-      case 'inbox': {
-        const name = core.registry.nameOf(conn)
-        if (msg.after !== undefined) return reply(conn, this.inboxAfter(name, msg.after, msg.limit))
-        return reply(conn, { t: 'inbox_result', messages: name ? core.events.inboxFor(name, msg.limit) : [] })
-      }
+      case 'inbox':
+        return reply(conn, this.handleInbox(core.registry.nameOf(conn), msg))
       case 'queue':
         return reply(conn, {
           t: 'queue_result',
@@ -2046,6 +2527,10 @@ export class SocketServer {
         return this.handlePermissionSelfGranted(conn, msg)
       case 'service_ask':
         return this.handleServiceAsk(conn, msg)
+      case 'integrity_check':
+        return this.handleIntegrityCheck(conn, msg)
+      case 'integrity_relaunch':
+        return this.handleIntegrityRelaunch(conn, msg)
       case 'answers_since':
         return reply(conn, this.answersSince(msg))
       case 'spawn':
@@ -2058,6 +2543,7 @@ export class SocketServer {
             ? { agents: core.agents.roster({ includeRetired: msg.includeRetired ?? false }) }
             : viewRoster(core.agents.roster({ includeRetired: true }), msg.view)),
           slots: this.supervisor.slotUsage(),
+          ...(msg.costs === true ? { costs: this.supervisor.agentCosts() } : {}),
         })
       case 'teleport':
         void this.handleTeleport(conn, msg)
@@ -2065,6 +2551,7 @@ export class SocketServer {
       case 'teleport_abort':
         return this.handleTeleportAbort(conn, msg.name)
       case 'account_move':
+      case 'account_move_check':
         void this.handleAccountMove(conn, msg)
         return
       case 'codex_wake_capped':
@@ -2091,12 +2578,15 @@ export class SocketServer {
           ok: msg.ok === true,
           ...(msg.reason === undefined ? {} : { reason: String(msg.reason) }),
           ...transcriptVerdictOf(msg),
+          ...missingOf(msg),
         })
         return
       case 'hosts':
         return reply(conn, { t: 'hosts_result', hosts: this.hosts.list() })
       case 'job_kick':
         return this.handleJobKick(conn, msg)
+      case 'hello':
+        return this.handleHello(conn, msg.agentId)
       case 'surface':
         return this.answerSwitch(conn, this.handleSurface(conn, msg.name))
       case 'background':
@@ -2104,11 +2594,13 @@ export class SocketServer {
       case 'resume':
         return this.keyed(conn, msg, () => this.handleResume(conn, msg))
       case 'park': {
-        const requester = this.core.registry.entryFor(conn)
+        const requester = this.class2RequesterOf(conn)
+        if (isRefusal(requester))
+          return reply(conn, { t: 'spawn_result', ok: false, reason: requester.refusal })
         void this.supervisor
           .park(msg.name, {
             requestedBy: requester?.name ?? HUMAN,
-            ...(requester?.agentId === undefined ? {} : { requesterAgentId: requester.agentId }),
+            ...this.ownershipOf(requester),
             ...(msg.noFixRoundCheck === true ? { noFixRoundCheck: true } : {}),
           })
           .then(result =>
@@ -2121,10 +2613,29 @@ export class SocketServer {
         return
       }
       case 'retire_finished': {
-        const { t: _kind, ...req } = msg
-        const caller = this.core.registry.nameOf(conn)
+        // CC-1138: the requester fields come from the connection only, never from the frame.
+        const {
+          t: _kind,
+          requesterAgentId: _id,
+          requesterBinding: _binding,
+          ...req
+        } = msg as typeof msg & Record<'requesterAgentId' | 'requesterBinding', unknown>
+        const requester = this.class2RequesterOf(conn)
+        if (isRefusal(requester))
+          return reply(conn, {
+            t: 'retire_finished_result',
+            ok: false,
+            reason: requester.refusal,
+            plan: [],
+            results: [],
+          })
+        const caller = requester?.name
         void this.supervisor
-          .retireFinished({ ...req, ...(caller === undefined ? {} : { caller }) })
+          .retireFinished({
+            ...req,
+            ...(caller === undefined ? {} : { caller }),
+            ...this.ownershipOf(requester),
+          })
           .then(outcome => reply(conn, { t: 'retire_finished_result', ...outcome }))
           .catch((err: Error) =>
             reply(conn, {
@@ -2138,12 +2649,19 @@ export class SocketServer {
         return
       }
       case 'retire': {
-        const actor = this.core.registry.nameOf(conn) ?? (msg.caller || undefined)
+        const requester = this.class2RequesterOf(conn)
+        if (isRefusal(requester))
+          return reply(conn, { t: 'spawn_result', ok: false, reason: requester.refusal })
+        const actor = requester?.name ?? (msg.caller || undefined)
         const agentId = msg.agentId
+        const claim = {
+          ...(actor === undefined ? {} : { requestedBy: actor }),
+          ...this.ownershipOf(requester),
+        }
         void (
           agentId === undefined
-            ? this.supervisor.retire(msg.name, msg.force === true, actor)
-            : this.supervisor.retireStale(agentId, msg.name, actor)
+            ? this.supervisor.retire(msg.name, msg.force === true, actor, claim)
+            : this.supervisor.retireStale(agentId, msg.name, actor, claim)
         ).then(result =>
           reply(conn, {
             t: 'spawn_result',
@@ -2271,6 +2789,7 @@ export class SocketServer {
     conn.on('data', read)
 
     const drop = (): void => {
+      this.declared.drop(conn)
       this.dropHooks(conn)
       this.hosts.drop(conn)
       this.dropRemoteSpawners(conn)

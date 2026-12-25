@@ -18,7 +18,8 @@ import {
   resolveAutoParkOnExit,
   resolveAccountRotation,
 } from '../config.js'
-import { readMemoryFree } from '../agents/machine-guard.js'
+import { readCpuPressure, readMemoryFree } from '../agents/machine-guard.js'
+import { readHostHeadroom } from '../agents/host-headroom.js'
 import { Semaphore } from '../agents/semaphore.js'
 import { backfillAtBoot } from '../agents/ledger/backfill-run.js'
 import { shadowLedgerFromConfig } from '../agents/ledger/shadow-ledger.js'
@@ -39,6 +40,7 @@ import {
 import { readReviewerAccount } from '../agents/reviewer-account-gate-read.js'
 import { readPoolPick, type PoolPickRequest } from '../agents/seats/pool-route.js'
 import { accountDirs, readAccountUsage } from '../agents/account-budget.js'
+import { accountIdentity } from '../agents/account-identity.js'
 import { BrokerCore } from './core.js'
 import { EventLog } from './event-log.js'
 import { activeHold } from './hold.js'
@@ -56,12 +58,14 @@ import {
 import { hostLeaseRefusal } from '../host-lease.js'
 import { logEvent } from './log.js'
 import { installedCliPaths, lsofCwd, readPsTable, startReaper } from './reaper.js'
-import { clearLaunchIdentity } from '../launch-identity.js'
+import { clearLaunchIdentity, PID_FILE_DELAY_ENV, RESTART_TOKEN_ENV } from '../launch-identity.js'
+import { restartLockHolder } from './restart-lock.js'
 import { startAgeOutSweep } from './age-out.js'
 import { startBurndownKick } from './burndown-kick.js'
 import { brokerJobKick } from './job-kick.js'
 import { startOrphanSweep } from '../agents/orphan-sweep.js'
 import { startProcessGuard } from '../agents/process-guard-monitor.js'
+import { startLoopStallMonitor } from './loop-stall.js'
 import { deliver, SocketServer } from './socket.js'
 import { ensureToken } from './token.js'
 import { VERSION } from './version.js'
@@ -101,17 +105,23 @@ export function newAgentSlots(): Semaphore {
  * not shift under a caller that only wants to know whether it won the race.
  */
 export async function startBroker(options: StartBrokerOptions = {}): Promise<net.Server | null> {
+  const restartToken = process.env[RESTART_TOKEN_ENV]
+  const pidFileDelayMs = testPidFileDelayMs(process.env[PID_FILE_DELAY_ENV])
   // A broker started by hand from inside an agent still must not hand that launch's identity or temp dir to its children.
   clearLaunchIdentity(process.env)
   const sock = socketPath()
   fs.mkdirSync(home(), { recursive: true })
-  if (isHeld() || isOffLease() || !(await claimSocketPath(sock))) return null
-  const listener = await listenOn(sock)
+  if (isHeld() || isRestartLocked(restartToken) || isOffLease() || !(await claimSocketPath(sock))) return null
+  const listener = await listenOn(sock, launcherOf(restartToken))
   if (listener === null) return null
 
   const { core, socketServer } = openServices()
+  const loopStall = startLoopStallMonitor({ log: logEvent, now: Date.now })
   listener.serve(socketServer)
   socketServer.startLifecycleVerifier()
+  socketServer.startIdlePrintWake()
+  if (!isEphemeralHome(home())) socketServer.startFootprintSampling()
+  if (!isEphemeralHome(home())) socketServer.startMergedRetire()
   const stopReaper = startBrokerReaper()
   const stopAgeOut = startAgeOutSweep(core)
   const stopOrphanSweep = startOrphanSweep(
@@ -132,8 +142,14 @@ export async function startBroker(options: StartBrokerOptions = {}): Promise<net
       ? null
       : await bindHttp(core, options.port ?? defaultPort(), ensureToken(), undefined, undefined, {
           slots: () => socketServer.slotUsage(),
+          loop: () => loopStall.monitor.health(),
           ...(lifecycle === undefined ? {} : { lifecycle }),
+          verdicts: {
+            permission: (msgId, behavior, channel) =>
+              socketServer.permissionVerdict(msgId, behavior, channel),
+          },
         })
+  if (pidFileDelayMs > 0) await new Promise(resolve => setTimeout(resolve, pidFileDelayMs))
   recordBrokerState(http?.port ?? null)
 
   // The watcher and the shutdown it triggers are mutually referential: shutdown
@@ -157,6 +173,7 @@ export async function startBroker(options: StartBrokerOptions = {}): Promise<net
       stopOrphanSweep()
       stopProcessGuard()
       stopBurndownKick()
+      loopStall.stop()
     },
   })
 
@@ -249,6 +266,19 @@ function isHeld(): boolean {
   return true
 }
 
+/** TP-4347: a live `service restart` lock admits only the broker carrying its token. */
+function isRestartLocked(token: string | undefined): boolean {
+  const lock = restartLockHolder()
+  if (lock === undefined || lock.token === token) return false
+  logEvent('broker_exit', { reason: 'restart lock held', holder: lock.pid })
+  return true
+}
+
+/** Logged on `broker_started`, so a restart's post-checks can tell its own broker from a racer's. */
+function launcherOf(token: string | undefined): BrokerLauncher {
+  return token !== undefined && restartLockHolder()?.token === token ? 'restart' : 'auto'
+}
+
 /** CC-806: the factory host lease names another machine, so this broker must not bind. */
 function isOffLease(): boolean {
   const message = hostLeaseRefusal()
@@ -319,13 +349,26 @@ export function openServices(ephemeral = isEphemeralHome(home())): {
         accountRotation: {
           config: resolveAccountRotation,
           readings: () => accountDirs(os.homedir(), process.env).map(dir => readAccountUsage(dir)),
+          identify: (dir: string) => accountIdentity(dir),
         },
       }
   const socketServer = new SocketServer(
     core,
     {
       semaphore: newAgentSlots(),
-      machineGuard: { readMemoryFree: () => readMemoryFree(), limits: resolveMachineLimits },
+      machineGuard: {
+        readMemoryFree: () => readMemoryFree(),
+        readCpuPressure: () => readCpuPressure(),
+        readHeadroom: () => readHostHeadroom(),
+        limits: resolveMachineLimits,
+      },
+      predictedCost: {
+        readMemoryFree: () => readMemoryFree(),
+        readCpuPressure: () => readCpuPressure(),
+        totalMemoryKb: () => os.totalmem() / 1024,
+        cpuCount: () => os.availableParallelism(),
+        limits: resolveMachineLimits,
+      },
       repoVisibility: repoVisibilityReader(),
       ...(ledger === undefined ? {} : { ledger }),
       ...journal,
@@ -334,6 +377,9 @@ export function openServices(ephemeral = isEphemeralHome(home())): {
   )
   return { core, socketServer }
 }
+
+/** `restart`: started by `service restart` holding the lock. `auto`: anything else. */
+type BrokerLauncher = 'restart' | 'auto'
 
 interface Listener {
   server: net.Server
@@ -349,7 +395,7 @@ interface Listener {
  * same question, but only through a callback, which would make the idle reaper's
  * timer async for no gain — and a counter is something a test can state outright.
  */
-async function listenOn(sock: string): Promise<Listener | null> {
+async function listenOn(sock: string, launcher: BrokerLauncher): Promise<Listener | null> {
   let open = 0
   let handle: ((conn: net.Socket) => void) | undefined
   const early: net.Socket[] = []
@@ -367,7 +413,7 @@ async function listenOn(sock: string): Promise<Listener | null> {
   if (!(await bind(server, sock))) return null
   server.on('error', err => logEvent('broker_error', { error: String(err) }))
   fs.chmodSync(sock, 0o600) // this user only; the trust boundary is the OS account
-  logEvent('broker_started', { pid: process.pid, sock })
+  logEvent('broker_started', { pid: process.pid, ppid: process.ppid, sock, launcher })
   const serve = (socketServer: SocketServer): void => {
     handle = conn => socketServer.onConnection(conn)
     for (const conn of early.splice(0)) handle(conn)
@@ -430,7 +476,7 @@ export async function bindHttp(
   token: string | null = null,
   attempts: number = BIND_RETRY_ATTEMPTS,
   retryDelayMs: number = BIND_RETRY_DELAY_MS,
-  readings: Pick<HttpAppOptions, 'slots' | 'lifecycle'> = {},
+  readings: Pick<HttpAppOptions, 'slots' | 'lifecycle' | 'verdicts' | 'loop'> = {},
 ): Promise<{ server: ServerType; port: number } | null> {
   let bound: number | null = null
   const app = buildHttpApp({ core, port: () => bound, token, dashboard: { token: () => token }, ...readings })
@@ -500,6 +546,15 @@ function tryBindOnce(
  * and writing the pid file, which a test races.
  */
 const BUILD_AT_LOAD = newestBuildMtime()
+
+/** Test seam (CC-1727): stands in for a loaded boot. Honoured only under an ephemeral home. */
+function testPidFileDelayMs(raw: string | undefined): number {
+  const ms = Number(raw)
+  if (!isEphemeralHome(home()) || !Number.isFinite(ms) || ms <= 0) return 0
+  return Math.min(ms, MAX_TEST_PID_FILE_DELAY_MS)
+}
+
+const MAX_TEST_PID_FILE_DELAY_MS = 10_000
 
 function recordBrokerState(port: number | null): void {
   writePidFile()

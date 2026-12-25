@@ -64,6 +64,7 @@ const STATUS: SeatStatus = {
     sonnetOnly: false,
     spendSince: null,
     note: null,
+    nextSpawnPool: null,
     allowance: {
       source: 'per_day_points',
       points: null,
@@ -82,8 +83,15 @@ const STATUS: SeatStatus = {
   machine: {
     headlessAgents: { live: 3, limit: 10 },
     memoryFree: { percent: 35, limit: 15 },
+    cpuPressure: { someAvg60: null, limit: 40, skipped: true },
     swap: { usedPercent: 40 },
     fullSuiteSlots: { inUse: 0, total: 4 },
+    headroom: {
+      tmp_inodes: { usedPercent: 13, limit: 70 },
+      tmp_bytes: { usedPercent: 20, limit: 85 },
+      disk_bytes: { usedPercent: 40, limit: 90 },
+    },
+    holding: null,
   },
   stop: null,
   machineStop: null,
@@ -391,7 +399,8 @@ describe('the 6,000-character cap', () => {
   })
 
   it('cuts the log section before the newest five messages, never the queue', async () => {
-    const bigQueue = `${NEXT}\n${'- in flight row\n'.repeat(200)}`
+    // Leaves headroom in the cap: the boot text prints paths, whose length varies with the run root.
+    const bigQueue = `${NEXT}\n${'- in flight row\n'.repeat(180)}`
     write(`queues/${SEAT}.md`, `${bigQueue}\n`)
     writeLog(`## State at teleport 1\n${'state line\n'.repeat(140)}`)
     sendMessages(10, 240)

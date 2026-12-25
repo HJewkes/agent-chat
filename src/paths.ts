@@ -18,6 +18,9 @@ export const pidPath = (): string => path.join(home(), 'broker.pid')
 /** Expiry in epoch ms written by `service stop --hold`; a broker refuses to start before it. */
 export const holdPath = (): string => path.join(home(), 'broker.hold')
 
+/** `{token, pid, until}` written by `service restart`; only the broker it starts may bind before `until`. */
+export const restartLockPath = (): string => path.join(home(), 'broker.restart-lock')
+
 /** `{port, version, started}` — what `restart` reads to reuse the port it was on. */
 export const metaPath = (): string => path.join(home(), 'broker.meta.json')
 
@@ -36,6 +39,9 @@ export const launcherKeyPath = (host: string): string => {
   if (!/^[a-z0-9.-]+$/i.test(host) || /^\.+$/.test(host)) throw new Error(`not a launcher host name: ${host}`)
   return path.join(launcherKeysDir(), `${host.toLowerCase()}.key`)
 }
+
+/** CC-1646: destination alias -> host name for hosts provisioned with `host key-new`. */
+export const launcherAliasesPath = (): string => path.join(launcherKeysDir(), 'aliases.json')
 
 /** The launcher machine's own copy of its secret, copied there out of band by the owner. */
 export const ownLauncherKeyPath = (): string => path.join(home(), 'launcher.key')
@@ -63,6 +69,9 @@ export const agentDir = (agentId: string): string => path.join(agentsDir(), agen
 
 /** Per-Codex-process state, keyed by the Codex pid that its MCP children and hooks share (CC-1509). */
 export const codexHostDir = (hostPid: number): string => path.join(home(), 'codex-hosts', String(hostPid))
+
+/** What a supervised Codex left undelivered, kept for the next `codex run` under that name (CC-1683). */
+export const codexPendingDir = (name: string): string => path.join(home(), 'codex-pending', name)
 
 /** User-defined agent profiles, layered over the four builtins. */
 export const profilesDir = (): string => path.join(home(), 'profiles')
@@ -116,6 +125,9 @@ export const denylistPath = (): string => path.join(home(), 'private-denylist.js
 
 /** The `core.hooksPath` every spawned agent's git runs with; rewritten at each spawn (CC-268). */
 export const gitHooksDir = (): string => path.join(home(), 'git-hooks')
+
+/** CC-1644: one 0600 key per launch, under the protected hooks root, that gh-write signs its gh calls with. */
+export const ghWriteKeysDir = (): string => path.join(gitHooksDir(), 'gh-write-keys')
 
 /** Holds the `gh` every spawned agent finds first on its PATH (CC-395). */
 export const ghShimDir = (): string => path.join(home(), 'gh-shim')
@@ -172,6 +184,16 @@ export const watchdogPlistPath = (): string =>
 export const watchdogLogDir = (): string =>
   path.join(os.homedir(), 'Library', 'Logs', 'agent-chat-seat-watchdog')
 
+/** The launchd label for `agent-chat seats held-relay`. */
+export const HELD_RELAY_LABEL = 'dev.hjewkes.agent-chat-held-relay'
+
+/** launchd reads agents from the real home, so this ignores `AGENT_CHAT_HOME`. */
+export const heldRelayPlistPath = (): string =>
+  path.join(os.homedir(), 'Library', 'LaunchAgents', `${HELD_RELAY_LABEL}.plist`)
+
+export const heldRelayLogDir = (): string =>
+  path.join(os.homedir(), 'Library', 'Logs', 'agent-chat-held-relay')
+
 /** The systemd user manager reads units from here (CC-816); like launchd's, it ignores `AGENT_CHAT_HOME`. */
 export const systemdUserUnitDir = (): string =>
   path.join(process.env.XDG_CONFIG_HOME || path.join(os.homedir(), '.config'), 'systemd', 'user')
@@ -179,6 +201,9 @@ export const systemdUserUnitDir = (): string =>
 /** A Linux job's log dir under the XDG state dir, as active-work's unit logs; `name` is the unit name. */
 export const linuxJobLogDir = (name: string): string =>
   path.join(process.env.XDG_STATE_HOME || path.join(os.homedir(), '.local', 'state'), name)
+
+/** CC-1661: seat-watch's one JSONL file per seat. */
+export const seatWatchDir = (): string => path.join(linuxJobLogDir('agent-chat'), 'seat-watch')
 
 /** The package root, reached identically from `dist/paths.js` and `src/paths.ts`. */
 const packageRoot = (): string => path.dirname(path.dirname(fileURLToPath(import.meta.url)))

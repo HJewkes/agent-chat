@@ -8,11 +8,15 @@ import {
   resolveAccountRotation,
   resolveAgentSlots,
   resolveCoordinatorGrantableTools,
+  resolveCrashLoop,
   resolveContextHintPolicy,
   resolveFullSuiteSlots,
   resolveGitShellAliases,
   resolveMachineLimits,
+  resolveMachineStopLimits,
   resolveNoticeTtlMs,
+  resolveCodexPendingTtlMs,
+  DEFAULT_CODEX_PENDING_TTL_HOURS,
   resolvePermissionHookTimeout,
   resolvePoolProbe,
   resolvePaceControllerMode,
@@ -25,8 +29,9 @@ import {
   retireThresholdK,
 } from '../config.js'
 import { newAgentSlots } from '../broker/daemon.js'
+import { SPAWN_HEADROOM_LIMITS, STOP_HEADROOM_LIMITS } from './helpers/headroom.js'
 import { Semaphore, DEFAULT_SLOTS } from '../agents/semaphore.js'
-import { writeLaunchFiles } from '../agents/launch-files.js'
+import { OFF_BROKER, writeLaunchFiles } from '../agents/launch-files.js'
 import type { LaunchPlan } from '../agents/types.js'
 import { GIT_SHIM_DIR_ENV, gitShimDirFor } from '../leak-guard/git-shim.js'
 import { gitHooksEnv } from '../leak-guard/hooks-dir.js'
@@ -172,14 +177,24 @@ describe('resolveReviewerWorktreeBudget', () => {
 
 describe('machine guard limits (CC-406)', () => {
   it('defaults to 10 headless agents, a 15 percent memory-free floor and 4 full-suite slots', () => {
-    expect(resolveMachineLimits()).toEqual({ headlessAgents: 10, memoryFreePercent: 15 })
+    expect(resolveMachineLimits()).toEqual({
+      headlessAgents: 10,
+      memoryFreePercent: 15,
+      cpuPressurePercent: 40,
+      headroom: SPAWN_HEADROOM_LIMITS,
+    })
     expect(resolveFullSuiteSlots()).toBe(4)
   })
 
   it('reads all three limits from config.json', () => {
     writeConfigJson({ machineHeadlessAgents: 6, machineMemoryFreePercent: 20, fullSuiteSlots: 2 })
 
-    expect(resolveMachineLimits()).toEqual({ headlessAgents: 6, memoryFreePercent: 20 })
+    expect(resolveMachineLimits()).toEqual({
+      headlessAgents: 6,
+      memoryFreePercent: 20,
+      cpuPressurePercent: 40,
+      headroom: SPAWN_HEADROOM_LIMITS,
+    })
     expect(resolveFullSuiteSlots()).toBe(2)
   })
 
@@ -187,6 +202,84 @@ describe('machine guard limits (CC-406)', () => {
     writeConfigJson({ machineMemoryFreePercent: value })
 
     expect(resolveMachineLimits().memoryFreePercent).toBe(15)
+  })
+
+  it('reads machineCpuPressurePercent, and null turns the check off (CC-1670)', () => {
+    writeConfigJson({ machineCpuPressurePercent: 55 })
+    expect(resolveMachineLimits().cpuPressurePercent).toBe(55)
+
+    writeConfigJson({ machineCpuPressurePercent: null })
+    expect(resolveMachineLimits().cpuPressurePercent).toBeNull()
+  })
+
+  it.each([0, 101, '40'])('falls back to 40 when machineCpuPressurePercent is %j', value => {
+    writeConfigJson({ machineCpuPressurePercent: value })
+
+    expect(resolveMachineLimits().cpuPressurePercent).toBe(40)
+  })
+
+  it('reads the three headroom keys, and null disables one (CC-1265)', () => {
+    writeConfigJson({
+      machineTmpInodesPercent: 60,
+      machineTmpBytesPercent: null,
+      machineDiskBytesPercent: 95,
+    })
+
+    expect(resolveMachineLimits().headroom).toEqual({
+      tmp_inodes: { percent: 60, configKey: 'machineTmpInodesPercent' },
+      tmp_bytes: { percent: null, configKey: 'machineTmpBytesPercent' },
+      disk_bytes: { percent: 95, configKey: 'machineDiskBytesPercent' },
+    })
+  })
+
+  it.each([0, 101, '70'])('falls back to the default when machineTmpInodesPercent is %j', value => {
+    writeConfigJson({ machineTmpInodesPercent: value })
+
+    expect(resolveMachineLimits().headroom.tmp_inodes.percent).toBe(70)
+  })
+})
+
+describe('machine stop limits (CC-1670)', () => {
+  it('defaults CPU pressure to 40 with load5 kept as a backstop', () => {
+    expect(resolveMachineStopLimits()).toMatchObject({ cpuPressurePercent: 40, load5: 28 })
+  })
+
+  it('reads machineStopCpuPressurePercent and a null load5 that turns the backstop off', () => {
+    writeConfigJson({ machineStopCpuPressurePercent: 60, machineStopLoad5: null })
+
+    expect(resolveMachineStopLimits()).toMatchObject({ cpuPressurePercent: 60, load5: null })
+  })
+
+  it('a null machineStopCpuPressurePercent disables the CPU trigger', () => {
+    writeConfigJson({ machineStopCpuPressurePercent: null })
+
+    expect(resolveMachineStopLimits().cpuPressurePercent).toBeNull()
+  })
+})
+
+describe('machine stop headroom limits (CC-1265)', () => {
+  it('defaults to 80% /tmp inodes and 95% /tmp and disk bytes', () => {
+    expect(resolveMachineStopLimits().headroom).toEqual(STOP_HEADROOM_LIMITS)
+  })
+
+  it('reads the three stop keys, and null disables one', () => {
+    writeConfigJson({
+      machineStopTmpInodesPercent: 75,
+      machineStopTmpBytesPercent: null,
+      machineStopDiskBytesPercent: 98,
+    })
+
+    expect(resolveMachineStopLimits().headroom).toEqual({
+      tmp_inodes: { percent: 75, configKey: 'machineStopTmpInodesPercent' },
+      tmp_bytes: { percent: null, configKey: 'machineStopTmpBytesPercent' },
+      disk_bytes: { percent: 98, configKey: 'machineStopDiskBytesPercent' },
+    })
+  })
+
+  it.each([0, 101, '80'])('falls back to 80 when machineStopTmpInodesPercent is %j', value => {
+    writeConfigJson({ machineStopTmpInodesPercent: value })
+
+    expect(resolveMachineStopLimits().headroom.tmp_inodes.percent).toBe(80)
   })
 })
 
@@ -318,6 +411,30 @@ describe('resolvePermissionHookTimeout', () => {
     writeConfigJson({ permissionHookTimeoutSeconds: 'soon' })
 
     expect(resolvePermissionHookTimeout()).toBe(DEFAULT_PERMISSION_HOOK_TIMEOUT_S)
+  })
+})
+
+describe('resolveCodexPendingTtlMs', () => {
+  it('defaults when the key is missing', () => {
+    expect(resolveCodexPendingTtlMs()).toBe(DEFAULT_CODEX_PENDING_TTL_HOURS * 3_600_000)
+  })
+
+  it('reads hours from config.json', () => {
+    writeConfigJson({ codexPendingTtlHours: 6 })
+
+    expect(resolveCodexPendingTtlMs()).toBe(6 * 3_600_000)
+  })
+
+  it('reads null as the sweep turned off', () => {
+    writeConfigJson({ codexPendingTtlHours: null })
+
+    expect(resolveCodexPendingTtlMs()).toBeNull()
+  })
+
+  it('falls back on a value that is not a positive integer', () => {
+    writeConfigJson({ codexPendingTtlHours: 0 })
+
+    expect(resolveCodexPendingTtlMs()).toBe(DEFAULT_CODEX_PENDING_TTL_HOURS * 3_600_000)
   })
 })
 
@@ -556,7 +673,7 @@ describe('gitShellAliases (CC-613)', () => {
       surface: 'headless',
     }
 
-    writeLaunchFiles(plan, {})
+    writeLaunchFiles(plan, {}, undefined, OFF_BROKER)
 
     const shim = fs.readFileSync(path.join(gitShimDirFor(hooksDir), 'git'), 'utf8')
     expect(shim).toContain("shell_aliases='p'")
@@ -585,5 +702,23 @@ describe('resolveAccountRotation', () => {
     writeConfigJson({ accountRotation: { enabled: 'no', ceilingPct: 140, exclude: ['personal'] } })
 
     expect(resolveAccountRotation()).toEqual({ enabled: true, ceilingPct: 90, exclude: ['personal'] })
+  })
+})
+
+describe('crash-loop limits (CC-1671 S4)', () => {
+  it('defaults to 30 seconds and 3 launches', () => {
+    expect(resolveCrashLoop()).toEqual({ seconds: 30, launches: 3 })
+  })
+
+  it('reads both keys, and null turns either off', () => {
+    writeConfigJson({ crashLoopSeconds: 45, crashLoopLaunches: null })
+
+    expect(resolveCrashLoop()).toEqual({ seconds: 45, launches: null })
+  })
+
+  it('falls back on a value that is not a positive whole number', () => {
+    writeConfigJson({ crashLoopSeconds: 0, crashLoopLaunches: 'three' })
+
+    expect(resolveCrashLoop()).toEqual({ seconds: 30, launches: 3 })
   })
 })

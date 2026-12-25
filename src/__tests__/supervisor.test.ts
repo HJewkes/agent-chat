@@ -1,18 +1,21 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { execFileSync } from 'node:child_process'
+import { execFileSync, spawn } from 'node:child_process'
 import type net from 'node:net'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { BrokerCore, type Conn } from '../broker/core.js'
 import { EventLog } from '../broker/event-log.js'
 import { Registry } from '../broker/registry.js'
 import { Semaphore } from '../agents/semaphore.js'
-import { SpawnRateBudget } from '../agents/spawn-rate.js'
+import { SpawnSlots } from '../agents/spawn-admission.js'
+import type { CrashLoopLimits } from '../agents/crash-loop.js'
+import { FootprintSampler, parseFootprintMeta } from '../agents/agent-footprint.js'
 import {
   coordinatorExemption,
   MAX_COORDINATOR_DEPTH,
   Supervisor,
+  type PredictedCostReaders,
   type SpawnOutcome,
   type SupervisorOptions,
 } from '../agents/supervisor.js'
@@ -157,7 +160,10 @@ function withStubbedSurface(
     settleMs?: number
     attachMs?: number
     semaphore?: Semaphore
-    spawnRateBudget?: SpawnRateBudget
+    spawnSlots?: SpawnSlots
+    crashLoop?: () => CrashLoopLimits
+    predictedCost?: PredictedCostReaders
+    footprint?: FootprintSampler
     hookSpawn?: HookSpawnFn
     launcherRunning?: LauncherProbe
     processProbe?: ProcessProbe
@@ -227,6 +233,8 @@ describe('spawning', () => {
     })
 
     it('does not let .. climb out to the root of the temp area', async () => {
+      // The run root may sit under the real home (~/.cache/ac-test), where the climb lands in a workspace.
+      vi.spyOn(os, 'homedir').mockReturnValue(workspace())
       const sup = withStubbedSurface()
       const shared = workspace()
       core.register(fakeConn(), { t: 'register', name: 'peer', workingOn: '', cwd: shared, pid: 1 })
@@ -471,8 +479,11 @@ describe('spawning', () => {
       'Bash(agent-chat inbox:*)',
       'Bash(agent-chat ask:*)',
       'Bash(agent-chat teleport:*)',
+      'Bash(agent-chat debug send:*)',
       'Bash(agent-chat agent:*)',
       'Bash(agent-chat port:*)',
+      'Bash(agent-chat seats:*)',
+      'Bash(agent-chat burndown:*)',
       'AskUserQuestion',
       ...workerConfigDenies(home()),
     ])
@@ -551,103 +562,163 @@ describe('the concurrency budget', () => {
 })
 
 /**
- * CC-25 — §11.3 promised "a spawn budget per requester per window" and it did
- * not exist. The semaphore bounds standing population; this bounds churn, which
- * the semaphore cannot see because each spawn in a loop is legal on its own.
+ * CC-1671 S3: replaced CC-25's fixed window. The semaphore bounds standing population;
+ * this bounds how many launches one requester has in flight.
  */
-describe('the spawn rate budget', () => {
+describe('the spawn burst guard', () => {
   /** A requester needs a registered session at `cwd` or checkCwd refuses first. */
   const registerPeer = (name: string, cwd: string): void => {
     core.register(fakeConn(), { t: 'register', name, workingOn: '', cwd, pid: 1 })
   }
+  const peerSpawn = (sup: Supervisor, name: string, cwd: string, requestedBy = 'peer') =>
+    sup.spawn(spawnReq({ name, requestedBy, cwd }))
 
-  it('refuses once a requester exceeds the per-window limit, naming the limit', async () => {
-    const spawnRateBudget = new SpawnRateBudget(60_000, 2)
-    const sup = withStubbedSurface({ spawnRateBudget })
+  /** The stubbed launch registers at once, so a slot still in flight is held by hand. */
+  const inFlight = (limit: number): SpawnSlots => {
+    const spawnSlots = new SpawnSlots(limit)
+    for (let i = 0; i < limit; i += 1) spawnSlots.hold('peer', `held-${i}`)
+    return spawnSlots
+  }
+
+  it('refuses past the in-flight limit with a retryable spawn_rate_limit naming it', async () => {
+    const sup = withStubbedSurface({ spawnSlots: inFlight(2) })
     const shared = workspace()
     registerPeer('peer', shared)
 
-    const first = await sup.spawn(spawnReq({ name: 'scout-1', requestedBy: 'peer', cwd: shared }))
-    const second = await sup.spawn(spawnReq({ name: 'scout-2', requestedBy: 'peer', cwd: shared }))
-    const third = await sup.spawn(spawnReq({ name: 'scout-3', requestedBy: 'peer', cwd: shared }))
-
-    expect(first.ok).toBe(true)
-    expect(second.ok).toBe(true)
-    expect(third.ok).toBe(false)
-    expect(third.reason).toMatch(/peer has attempted 2 spawns in the last 60s \(limit 2\)/)
-  })
-
-  it('types a spawn past the rate budget as a retryable spawn_rate_limit, reason text unchanged', async () => {
-    const spawnRateBudget = new SpawnRateBudget(60_000, 1)
-    const sup = withStubbedSurface({ spawnRateBudget })
-    const shared = workspace()
-    registerPeer('peer', shared)
-
-    await sup.spawn(spawnReq({ name: 'scout-1', requestedBy: 'peer', cwd: shared }))
-    const refused = await sup.spawn(spawnReq({ name: 'scout-2', requestedBy: 'peer', cwd: shared }))
+    const refused = await peerSpawn(sup, 'scout-3', shared)
 
     expect(refused).toEqual({
       ok: false,
       code: 'spawn_rate_limit',
       retryable: true,
-      reason: 'peer has attempted 1 spawns in the last 60s (limit 1); wait before spawning again',
+      reason: 'peer has 2 launches in flight (limit 2); retry when one registers or exits',
     })
   })
 
   it('records the refusal as an event, not just a reply string', async () => {
-    const spawnRateBudget = new SpawnRateBudget(60_000, 1)
-    const sup = withStubbedSurface({ spawnRateBudget })
+    const sup = withStubbedSurface({ spawnSlots: inFlight(1) })
     const shared = workspace()
     registerPeer('peer', shared)
 
-    await sup.spawn(spawnReq({ name: 'scout-1', requestedBy: 'peer', cwd: shared }))
-    await sup.spawn(spawnReq({ name: 'scout-2', requestedBy: 'peer', cwd: shared }))
+    await peerSpawn(sup, 'scout-2', shared)
 
     const refusal = core.events.history(10).find(r => r.kind === 'agent_spawn_refused')
     expect(refusal?.from).toBe('peer')
-    expect(refusal?.text).toMatch(/attempted 1 spawns/)
+    expect(refusal?.text).toMatch(/1 launches in flight/)
   })
 
-  it('tracks requesters independently, so a busy peer does not throttle another', async () => {
-    const spawnRateBudget = new SpawnRateBudget(60_000, 1)
-    const sup = withStubbedSurface({ spawnRateBudget })
-    const sharedA = workspace()
-    const sharedB = workspace()
-    registerPeer('alice', sharedA)
-    registerPeer('bob', sharedB)
+  it('counts each requester separately', async () => {
+    const sup = withStubbedSurface({ spawnSlots: inFlight(1) })
+    const shared = workspace()
+    registerPeer('bob', shared)
 
-    const peerA = await sup.spawn(spawnReq({ name: 'scout-a', requestedBy: 'alice', cwd: sharedA }))
-    const peerB = await sup.spawn(spawnReq({ name: 'scout-b', requestedBy: 'bob', cwd: sharedB }))
-
-    expect(peerA.ok).toBe(true)
-    expect(peerB.ok).toBe(true)
+    expect((await peerSpawn(sup, 'scout-b', shared, 'bob')).ok).toBe(true)
   })
 
-  it('lets a spent budget free up once the window has passed', async () => {
-    const spawnRateBudget = new SpawnRateBudget(60_000, 1)
-    const sup = withStubbedSurface({ spawnRateBudget })
+  it('takes a slot for a launch and gives it back when the agent registers', async () => {
+    const spawnSlots = new SpawnSlots(1)
+    const hold = vi.spyOn(spawnSlots, 'hold')
+    const sup = withStubbedSurface({ spawnSlots })
     const shared = workspace()
     registerPeer('peer', shared)
 
-    await sup.spawn(spawnReq({ name: 'scout-1', requestedBy: 'peer', cwd: shared }))
-    const blocked = await sup.spawn(spawnReq({ name: 'scout-2', requestedBy: 'peer', cwd: shared }))
-    expect(blocked.ok).toBe(false)
+    const first = await peerSpawn(sup, 'scout-1', shared)
+    const second = await peerSpawn(sup, 'scout-2', shared)
 
-    vi.advanceTimersByTime(60_001)
+    expect(hold).toHaveBeenCalledWith('peer', first.agentId)
+    expect(second.ok).toBe(true)
+  })
 
-    const after = await sup.spawn(spawnReq({ name: 'scout-3', requestedBy: 'peer', cwd: shared }))
-    expect(after.ok).toBe(true)
+  it('frees the slot at once when the agent registers', async () => {
+    const sup = withStubbedSurface({ spawnSlots: inFlight(1) })
+    const shared = workspace()
+    registerPeer('peer', shared)
+    expect((await peerSpawn(sup, 'scout-1', shared)).ok).toBe(false)
+
+    core.append({ kind: 'agent_attached', actor: 'scout-0', ref: 'held-0' })
+
+    expect((await peerSpawn(sup, 'scout-2', shared)).ok).toBe(true)
+  })
+
+  it('frees the slot at once when the agent exits, with no time passing', async () => {
+    const sup = withStubbedSurface({ spawnSlots: inFlight(1) })
+    const shared = workspace()
+    registerPeer('peer', shared)
+
+    core.append({ kind: 'agent_exited', actor: 'scout-0', ref: 'held-0' })
+
+    expect((await peerSpawn(sup, 'scout-2', shared)).ok).toBe(true)
+  })
+
+  it('refuses at the last step too, so concurrent spawns cannot overshoot', async () => {
+    const spawnSlots = new SpawnSlots(1)
+    const sup = withStubbedSurface({ spawnSlots })
+    const shared = workspace()
+    registerPeer('peer', shared)
+    vi.spyOn(sup as unknown as { lintBrief: () => Promise<unknown> }, 'lintBrief').mockImplementation(
+      async () => {
+        spawnSlots.hold('peer', 'raced')
+        return { warnings: [] }
+      },
+    )
+
+    const refused = await peerSpawn(sup, 'scout-1', shared)
+
+    expect(refused).toMatchObject({ ok: false, code: 'spawn_rate_limit' })
   })
 
   it('exempts the human at the CLI, same reasoning as checkCwd', async () => {
-    const spawnRateBudget = new SpawnRateBudget(60_000, 1)
-    const sup = withStubbedSurface({ spawnRateBudget })
+    const sup = withStubbedSurface({ spawnSlots: new SpawnSlots(1) })
 
     const first = await sup.spawn(spawnReq({ name: 'scout-1', requestedBy: 'human' }))
     const second = await sup.spawn(spawnReq({ name: 'scout-2', requestedBy: 'human' }))
 
     expect(first.ok).toBe(true)
     expect(second.ok).toBe(true)
+  })
+})
+
+describe('predicted-cost admission', () => {
+  const GIB_KB = 1024 ** 2
+  const readers = (over: Partial<PredictedCostReaders> = {}): PredictedCostReaders => ({
+    readMemoryFree: () => ({ freePercent: 20 }),
+    totalMemoryKb: () => 100 * GIB_KB,
+    cpuCount: () => 10,
+    limits: () => ({ memoryFreePercent: 15 }),
+    ...over,
+  })
+
+  it('refuses when the p90 would cross the floor, naming the resource', async () => {
+    const sup = withStubbedSurface({
+      predictedCost: readers({ readMemoryFree: () => ({ freePercent: 16 }) }),
+    })
+
+    const refused = await sup.spawn(spawnReq({ name: 'scout-1', requestedBy: 'human' }))
+
+    expect(refused).toMatchObject({ ok: false, code: 'machine_predicted_memory', retryable: true })
+    expect(refused.reason).toMatch(/predicted memory: 16% free now/)
+  })
+
+  it('counts a launch in flight against the next until it ends', async () => {
+    const spawnSlots = new SpawnSlots()
+    spawnSlots.hold('human', 'held', { rssKb: 4 * GIB_KB, cpuCores: 0 })
+    const sup = withStubbedSurface({
+      spawnSlots,
+      predictedCost: readers({ readMemoryFree: () => ({ freePercent: 18 }) }),
+    })
+
+    expect((await sup.spawn(spawnReq({ name: 'scout-1', requestedBy: 'human' }))).ok).toBe(false)
+
+    core.append({ kind: 'agent_exited', actor: 'held', ref: 'held' })
+    expect((await sup.spawn(spawnReq({ name: 'scout-2', requestedBy: 'human' }))).ok).toBe(true)
+  })
+
+  it('admits when the reading failed', async () => {
+    const sup = withStubbedSurface({
+      predictedCost: readers({ readMemoryFree: () => ({ error: 'no reader' }) }),
+    })
+
+    expect((await sup.spawn(spawnReq({ name: 'scout-1', requestedBy: 'human' }))).ok).toBe(true)
   })
 })
 
@@ -677,6 +748,51 @@ describe('inferring the exit of a visible agent', () => {
 
     expect(kindsFor('a1')).toContain('agent_exited')
     expect(core.agents.get('a1')?.state).toBe('exited')
+  })
+
+  it('records the run measured so far on its exit row', async () => {
+    const footprint = new FootprintSampler({
+      stat: async () => ({ ppid: 1, cpuTicks: 250, rssKb: 2048, startTicks: 1 }),
+      children: async () => [],
+      tmpDir: async () => undefined,
+      countFiles: async () => undefined,
+    })
+    const sup = withStubbedSurface({ settleMs: 1000, footprint })
+    liveAgent(sup, 'a1', 'scout')
+    await footprint.sample([{ agentId: 'a1', rootPids: [10] }])
+
+    core.append({ kind: 'agent_detached', actor: 'scout', ref: 'a1' })
+    vi.advanceTimersByTime(1000)
+
+    const exit = core.events.agentEvents().find(r => r.kind === 'agent_exited')
+    expect(parseFootprintMeta(exit?.meta ?? {})).toMatchObject({
+      samples: 1,
+      cpuSeconds: 2.5,
+      rssPeakKb: 2048,
+      childrenPeak: 0,
+    })
+    expect(footprint.peek('a1')).toBeUndefined()
+  })
+
+  it('reports a sampled live agent and the exits behind each estimate', async () => {
+    const footprint = new FootprintSampler({
+      stat: async () => ({ ppid: 1, cpuTicks: 100, rssKb: 512, startTicks: 1 }),
+      children: async () => [],
+      tmpDir: async () => undefined,
+      countFiles: async () => undefined,
+    })
+    const sup = withStubbedSurface({ settleMs: 1000, footprint })
+    liveAgent(sup, 'a1', 'scout')
+    await footprint.sample([{ agentId: 'a1', rootPids: [10] }])
+
+    expect(sup.agentCosts().running).toEqual([
+      expect.objectContaining({ name: 'scout', cpuSeconds: 1, rssPeakKb: 512 }),
+    ])
+
+    core.append({ kind: 'agent_detached', actor: 'scout', ref: 'a1' })
+    vi.advanceTimersByTime(1000)
+
+    expect(sup.agentCosts().estimates).toEqual([expect.objectContaining({ exits: 1, source: 'default' })])
   })
 
   it('says the exit was inferred rather than reporting an exit code it never saw', () => {
@@ -797,7 +913,72 @@ describe('kill', () => {
   it('reports plainly when there is no such live agent', () => {
     expect(withStubbedSurface().kill('nobody').reason).toMatch(/no live agent named "nobody"/)
   })
+
+  /**
+   * CC-455. The fake launcher forwards SIGTERM, as run-agent does, to a child that ignores it.
+   * Kills the mutation that sends the escalating SIGKILL to the launcher's pid instead of its group.
+   */
+  it('escalates to a SIGKILL that reaches a child ignoring SIGTERM', async () => {
+    vi.useRealTimers()
+    const { launcher, childPid } = await startStubbornLauncher()
+    try {
+      vi.useFakeTimers()
+      const sup = withStubbedSurface()
+      liveOn(sup, 'headless', launcher.pid)
+
+      expect(sup.kill('scout').ok).toBe(true)
+      vi.advanceTimersByTime(3000)
+      vi.useRealTimers()
+
+      expect(await goneWithin(childPid, 5000)).toBe(true)
+    } finally {
+      for (const pid of [-launcher.pid!, childPid]) signalQuietly(pid)
+    }
+  }, 15_000)
 })
+
+const STUBBORN_CHILD = `process.on('SIGTERM', () => {}); setInterval(() => {}, 1000); process.stdout.write('ready')`
+const FORWARDING_LAUNCHER = `
+  const child = require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(STUBBORN_CHILD)}], { stdio: ['ignore', 'pipe', 'ignore'] })
+  process.on('SIGTERM', () => child.kill('SIGTERM'))
+  child.stdout.once('data', () => process.stdout.write(String(child.pid)))
+`
+
+/** A detached launcher, like the headless surface starts, whose child ignores SIGTERM. */
+async function startStubbornLauncher(): Promise<{ launcher: ReturnType<typeof spawn>; childPid: number }> {
+  const launcher = spawn(process.execPath, ['-e', FORWARDING_LAUNCHER], {
+    detached: true,
+    stdio: ['ignore', 'pipe', 'ignore'],
+  })
+  const childPid = await new Promise<number>((resolve, reject) => {
+    launcher.stdout!.once('data', chunk => resolve(Number(String(chunk))))
+    launcher.once('exit', () => reject(new Error('fake launcher exited before its child was ready')))
+  })
+  return { launcher, childPid }
+}
+
+function signalQuietly(pid: number): void {
+  try {
+    process.kill(pid, 'SIGKILL')
+  } catch {
+    // already gone
+  }
+}
+
+function isAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+
+async function goneWithin(pid: number, ms: number): Promise<boolean> {
+  const deadline = Date.now() + ms
+  while (isAlive(pid) && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 50))
+  return !isAlive(pid)
+}
 
 describe('retire', () => {
   it('frees the name, which nothing else does', async () => {
@@ -2566,6 +2747,162 @@ describe('spawn privilege', () => {
       expect(result.reason).toMatch(/not granted \(WebFetch\)/)
     })
   })
+
+  /**
+   * CC-1654: a coordinator holding bare Bash and Read already holds every scoped form of them, so
+   * the shipped researcher is a strict subset of it. Only containment is claimed: each child grant
+   * is held by the parent, and each parent deny is still denied to the child.
+   */
+  describe('coordinator spawns researcher (CC-1654)', () => {
+    const OPUS_COORDINATOR = [
+      'Read',
+      'Write',
+      'Edit',
+      'Bash',
+      'Grep',
+      'Glob',
+      'Monitor',
+      'mcp__active-work__*',
+      'Bash(agent-chat burndown unstall:*)',
+      'WebSearch',
+      'WebFetch',
+    ]
+    const AGENT_CHAT_VERBS = ['endorse', 'dismiss', 'send', 'answer', 'approve', 'inbox', 'ask', 'teleport']
+    const OPUS_COORDINATOR_DENIED = [
+      ...AGENT_CHAT_VERBS.map(verb => `Bash(agent-chat ${verb}:*)`),
+      'Bash(agent-chat debug send:*)',
+      'AskUserQuestion',
+    ]
+    const REPO_RESEARCHER = path.resolve(
+      path.dirname(new URL(import.meta.url).pathname),
+      '../../profiles/researcher.json',
+    )
+
+    type ProfileBody = { allowedTools: string[]; disallowedTools: string[] } & Record<string, unknown>
+    const repoResearcher = (): ProfileBody =>
+      JSON.parse(fs.readFileSync(REPO_RESEARCHER, 'utf8')) as ProfileBody
+
+    const writeProfile = (name: string, body: Record<string, unknown>): void => {
+      fs.writeFileSync(path.join(profilesDirFor(), `${name}.json`), JSON.stringify(body))
+    }
+
+    const parentRow = (cwd: string, tools: string[], denied: string[]): string => {
+      const { msgId } = core.append({
+        kind: 'agent_spawned',
+        actor: 'human',
+        target: 'coord-agent',
+        meta: {
+          name: 'coord-agent',
+          depth: '1',
+          role: 'coordinator',
+          allowed_tools: tools.join(','),
+          disallowed_tools: denied.join(','),
+        },
+      })
+      core.register(fakeConn(), { t: 'register', name: 'coord-agent', workingOn: '', cwd, pid: 1 })
+      return msgId
+    }
+
+    const spawnFrom = async (tools: string[], denied: string[], profile: string) => {
+      const sup = withStubbedSurface()
+      const cwd = workspace()
+      const parentAgentId = parentRow(cwd, tools, denied)
+      return sup.spawn(spawnReq({ profile, requestedBy: 'coord-agent', parentAgentId, cwd }))
+    }
+
+    const scopedChild = (allowedTools: string[], disallowedTools: string[] = []): void =>
+      writeProfile('scoped-child', {
+        model: 'sonnet',
+        allowedTools,
+        disallowedTools,
+        isolation: 'none',
+        surface: 'headless',
+      })
+
+    /** A live copy may add a scoped Read of its pdfs directory; bare Read covers that too. */
+    it('lets an opus-shaped coordinator spawn the shipped researcher, recording the covered grants', async () => {
+      const researcher = repoResearcher()
+      const allowedTools = [...researcher.allowedTools, 'Read(//data/pdfs/**)']
+      writeProfile('researcher', { ...researcher, allowedTools })
+
+      const result = await spawnFrom(OPUS_COORDINATOR, OPUS_COORDINATOR_DENIED, 'researcher')
+
+      expect(result.ok).toBe(true)
+      const row = core.events.agentEvents().find(r => r.kind === 'agent_spawned' && r.target === 'scout')
+      expect(row?.meta.covered_by_bare_grant).toBe('Bash(fetch-pdf *),Read(//data/pdfs/**)')
+      expect(row?.meta.granted_by_exemption).toBeUndefined()
+    })
+
+    it('refuses the researcher without the agent-chat denies its coordinator carries', async () => {
+      const researcher = repoResearcher()
+      const disallowedTools = researcher.disallowedTools.filter(tool => !tool.startsWith('Bash(agent-chat '))
+      writeProfile('researcher', { ...researcher, disallowedTools })
+
+      const result = await spawnFrom(OPUS_COORDINATOR, OPUS_COORDINATOR_DENIED, 'researcher')
+
+      expect(result.ok).toBe(false)
+      expect(result.reason).toMatch(/weaker deny list/)
+      for (const verb of ['endorse', 'dismiss', 'send', 'answer', 'approve'])
+        expect(result.reason).toContain(`Bash(agent-chat ${verb}:*)`)
+    })
+
+    it('does not let a scoped Read grant cover a child asking for bare Read', async () => {
+      scopedChild(['Read', 'Grep'])
+
+      const result = await spawnFrom(['Read(//proj/**)', 'Grep'], [], 'scoped-child')
+
+      expect(result.ok).toBe(false)
+      expect(result.reason).toMatch(/not granted \(Read\)/)
+    })
+
+    it('does not let one scoped Bash grant cover a narrower scope of it', async () => {
+      scopedChild(['Read', 'Bash(git push:*)'])
+
+      const result = await spawnFrom(['Read', 'Bash(git:*)'], [], 'scoped-child')
+
+      expect(result.ok).toBe(false)
+      expect(result.reason).toMatch(/not granted \(Bash\(git push:\*\)\)/)
+    })
+
+    it('does not let a bare grant cover a different tool whose name it prefixes', async () => {
+      scopedChild(['Read', 'BashX'])
+
+      const result = await spawnFrom(['Read', 'Bash'], [], 'scoped-child')
+
+      expect(result.ok).toBe(false)
+      expect(result.reason).toMatch(/not granted \(BashX\)/)
+    })
+
+    it('still refuses a coordinator that lacks the web tools', async () => {
+      writeProfile('researcher', repoResearcher())
+      const withoutWeb = OPUS_COORDINATOR.filter(tool => !tool.startsWith('Web'))
+
+      const result = await spawnFrom(withoutWeb, OPUS_COORDINATOR_DENIED, 'researcher')
+
+      expect(result.ok).toBe(false)
+      expect(result.reason).toMatch(/not granted \(WebSearch, WebFetch\)/)
+    })
+
+    /** A worker row never reaches this check (CC-163 refuses it first), so the shape rides on a coordinator row. */
+    it('still refuses an implementer-shaped grant holding bare Bash but no web tools', async () => {
+      writeProfile('researcher', repoResearcher())
+
+      const result = await spawnFrom(['Bash', 'Read', 'Write', 'Edit', 'Grep', 'Glob'], [], 'researcher')
+
+      expect(result.ok).toBe(false)
+      expect(result.reason).toMatch(/not granted \(WebSearch, WebFetch\)/)
+    })
+
+    it('refuses a scoped grant the parent holds through bare Bash but was denied', async () => {
+      scopedChild(['Read', 'Bash(git push:*)'])
+
+      const result = await spawnFrom(['Read', 'Bash'], ['Bash(git push:*)'], 'scoped-child')
+
+      expect(result.ok).toBe(false)
+      expect(result.reason).toMatch(/weaker deny list/)
+      expect(result.reason).toContain('Bash(git push:*)')
+    })
+  })
 })
 
 /** CC-451: the exemption rule itself, apart from the spawn path that reaches it. */
@@ -2920,6 +3257,68 @@ describe('reporting a spawn only once the agent has attached', () => {
     const agent = core.agents.get(result.agentId as string)
     expect(agent?.exit?.failedToStart).toBe(true)
     expect(pairPresence(agent as AgentIdentity, { connected: false }).status).toBe('failed')
+  })
+
+  /**
+   * CC-1718: under broker load every register frame timed out, claude finished
+   * its turn and exited 0, and the `registered` row landed after the exit. The
+   * transcript it wrote is the evidence it ran, so the spawn is launched and the
+   * exit an ordinary finish, not agent_spawn_failed.
+   */
+  it('counts a clean exit with this run’s transcript as launched when it never registered', async () => {
+    stopAutoAttach()
+    const exitWithTranscript = (listener: (...args: unknown[]) => void): void => {
+      writeTranscriptFor(core.agents.roster().find(a => a.name === 'worker') as AgentIdentity)
+      listener(0, null)
+    }
+    supervisor = new Supervisor(
+      core,
+      withShadow({
+        attachMs: 60_000,
+        surface: {
+          platform: 'linux',
+          spawn: () => ({
+            pid: 4243,
+            unref: () => undefined,
+            once: (event: string, listener: (...args: unknown[]) => void) => {
+              if (event === 'exit') queueMicrotask(() => exitWithTranscript(listener))
+            },
+          }),
+        },
+      }),
+    )
+
+    const result = await supervisor.spawn(spawnReq({ name: 'worker' }))
+
+    expect(result.ok).toBe(true)
+    const agent = core.agents.get(result.agentId as string)
+    expect(agent?.exit?.failedToStart).toBeUndefined()
+    expect(pairPresence(agent as AgentIdentity, { connected: false }).status).toBe('finished')
+  })
+
+  it('still fails a clean exit that left no transcript from this run', async () => {
+    stopAutoAttach()
+    supervisor = new Supervisor(
+      core,
+      withShadow({
+        attachMs: 60_000,
+        surface: {
+          platform: 'linux',
+          spawn: () => ({
+            pid: 4244,
+            unref: () => undefined,
+            once: (event: string, listener: (...args: unknown[]) => void) => {
+              if (event === 'exit') queueMicrotask(() => listener(0, null))
+            },
+          }),
+        },
+      }),
+    )
+
+    const result = await supervisor.spawn(spawnReq())
+
+    expect(result.ok).toBe(false)
+    expect(result.reason).toMatch(/exited before registering \(exit code 0\)/)
   })
 
   /**
@@ -3639,6 +4038,158 @@ describe('spawning onto an existing session', () => {
  * transcript only under the project dir of the cwd it starts in, so the
  * worktree comes back at its recorded path before the session does.
  */
+describe('an agent crash-looping at launch (CC-1671 S4)', () => {
+  const exitAs = (sup: Supervisor, agentId: string, code: number | null, signal: string | null = null) =>
+    (sup as unknown as { recordExit: (id: string, o: unknown) => Promise<void> }).recordExit.call(
+      sup,
+      agentId,
+      {
+        code,
+        signal,
+      },
+    )
+  const relaunch = (sup: Supervisor, name = 'scout') =>
+    sup.resume(name, { source: 'watchdog', message: 'wake' })
+  const crashLoopRows = () => core.events.history(50).filter(r => r.text?.includes('crashed at launch'))
+
+  /** Spawns, crashes, then has automation relaunch it `times` more, crashing each time. */
+  async function crashRepeatedly(sup: Supervisor, times: number): Promise<string> {
+    const spawned = await sup.spawn(spawnReq({ spawnerConfigDir: workspace() }))
+    const agentId = spawned.agentId as string
+    writeTranscriptFor(core.agents.get(agentId)!)
+    await exitAs(sup, agentId, 1)
+    for (let i = 1; i < times; i += 1) {
+      expect((await relaunch(sup)).ok).toBe(true)
+      await exitAs(sup, agentId, 1)
+    }
+    return agentId
+  }
+
+  it('stops automated relaunches after K crashes while other spawns keep admitting', async () => {
+    const sup = withStubbedSurface()
+    const spawned = await sup.spawn(spawnReq({ spawnerConfigDir: workspace() }))
+    const agentId = spawned.agentId as string
+    writeTranscriptFor(core.agents.get(agentId)!)
+    const others: boolean[] = []
+
+    await exitAs(sup, agentId, 1)
+    others.push((await sup.spawn(spawnReq({ name: 'other-1' }))).ok)
+    expect((await relaunch(sup)).ok).toBe(true)
+    await exitAs(sup, agentId, 1)
+    others.push((await sup.spawn(spawnReq({ name: 'other-2' }))).ok)
+    expect((await relaunch(sup)).ok).toBe(true)
+    await exitAs(sup, agentId, 1)
+    others.push((await sup.spawn(spawnReq({ name: 'other-3' }))).ok)
+    const refused = await relaunch(sup)
+
+    expect(refused).toMatchObject({ ok: false, code: 'crash_looping', retryable: false })
+    expect(refused.reason).toMatch(/last exit code 1, 3 launches in a row/)
+    expect(others).toEqual([true, true, true])
+    expect((await sup.spawn(spawnReq({ name: 'other-4' }))).ok).toBe(true)
+  })
+
+  it('marks the row with the last exit and tells the spawner once', async () => {
+    const sup = withStubbedSurface()
+    const agentId = await crashRepeatedly(sup, 3)
+
+    await relaunch(sup)
+    await relaunch(sup)
+
+    expect(core.agents.get(agentId)?.crashLoop).toMatchObject({ count: 3, code: 1 })
+    expect(crashLoopRows()).toHaveLength(1)
+  })
+
+  it('keeps the output tail on the mark, bounded', async () => {
+    const sup = withStubbedSurface()
+    const agentId = await crashRepeatedly(sup, 2)
+    writeOutputTail(agentDir(agentId), `${'x'.repeat(2000)}boom`)
+    expect((await relaunch(sup)).ok).toBe(true)
+
+    await exitAs(sup, agentId, 7)
+
+    const tail = core.agents.get(agentId)?.crashLoop?.stderrTail
+    expect(tail).toMatch(/boom$/)
+    expect(tail).toHaveLength(500)
+    expect(core.agents.get(agentId)?.crashLoop?.code).toBe(7)
+  })
+
+  it('never marks a healthy short agent that exits 0 in 10 s', async () => {
+    const sup = withStubbedSurface()
+    const spawned = await sup.spawn(spawnReq({ spawnerConfigDir: workspace() }))
+    const agentId = spawned.agentId as string
+    writeTranscriptFor(core.agents.get(agentId)!)
+
+    for (let i = 0; i < 5; i += 1) {
+      vi.spyOn(Date, 'now').mockReturnValue(core.runStartedAt(core.agents.get(agentId)!) + 10_000)
+      await exitAs(sup, agentId, 0)
+      vi.restoreAllMocks()
+      expect((await relaunch(sup)).ok).toBe(true)
+    }
+
+    expect(core.agents.get(agentId)?.crashStreak).toBeUndefined()
+    expect(core.agents.get(agentId)?.crashLoop).toBeUndefined()
+  })
+
+  it('does not count a crash long after launch, and it ends a streak', async () => {
+    const sup = withStubbedSurface()
+    const agentId = await crashRepeatedly(sup, 2)
+    expect((await relaunch(sup)).ok).toBe(true)
+    vi.spyOn(Date, 'now').mockReturnValue(core.runStartedAt(core.agents.get(agentId)!) + 31_000)
+
+    await exitAs(sup, agentId, 1)
+    vi.restoreAllMocks()
+
+    expect(core.agents.get(agentId)?.crashStreak).toBeUndefined()
+    expect((await relaunch(sup)).ok).toBe(true)
+  })
+
+  it('a resume by hand runs and clears the mark, and the count starts over', async () => {
+    const sup = withStubbedSurface()
+    const agentId = await crashRepeatedly(sup, 3)
+
+    expect((await sup.resume('scout')).ok).toBe(true)
+
+    expect(core.agents.get(agentId)?.crashLoop).toBeUndefined()
+    expect(core.agents.get(agentId)?.crashStreak).toBeUndefined()
+    await exitAs(sup, agentId, 1)
+    expect(core.agents.get(agentId)?.crashStreak).toBe(1)
+    expect((await relaunch(sup)).ok).toBe(true)
+  })
+
+  it('stops a relaunch under a new id, while a spawn by hand of that name stands clear', async () => {
+    const sup = withStubbedSurface()
+    const agentId = await crashRepeatedly(sup, 3)
+    const lineage = { name: 'scout-2', lineageFrom: agentId }
+
+    const automated = await sup.spawn(spawnReq({ ...lineage, launchedBy: 'seat-watchdog' }))
+    const byHand = await sup.spawn(spawnReq(lineage))
+
+    expect(automated).toMatchObject({ ok: false, code: 'crash_looping' })
+    expect(byHand.ok).toBe(true)
+    expect(core.agents.byName('scout-2')?.crashLoop).toBeUndefined()
+  })
+
+  it('carries the count across an automated spawn with lineage', async () => {
+    const sup = withStubbedSurface()
+    const agentId = await crashRepeatedly(sup, 2)
+
+    const next = await sup.spawn(
+      spawnReq({ name: 'scout-2', lineageFrom: agentId, launchedBy: 'seat-watchdog' }),
+    )
+    await exitAs(sup, next.agentId as string, 1)
+
+    expect(core.agents.get(next.agentId as string)?.crashLoop).toMatchObject({ count: 3 })
+  })
+
+  it('does nothing with either limit null', async () => {
+    const sup = withStubbedSurface({ crashLoop: () => ({ seconds: 30, launches: null }) })
+    const agentId = await crashRepeatedly(sup, 4)
+
+    expect(core.agents.get(agentId)?.crashLoop).toBeUndefined()
+    expect((await relaunch(sup)).ok).toBe(true)
+  })
+})
+
 describe('resuming an agent whose worktree was removed', () => {
   const SCOUT_BRANCH = 'agent-chat/scout'
 

@@ -205,8 +205,10 @@ The broker starts itself on first use and outlives the session that spawned it.
 State lives in `~/.agent-chat/` (`chat.sock`, `events.db`, `broker.log`);
 override with `AGENT_CHAT_HOME`.
 
-Set `AGENT_CHAT_NO_AUTOSTART=1` to stop the CLI starting a broker: when none is
-listening, a verb prints one stderr line starting `broker unavailable` and exits 69
+Set `AGENT_CHAT_NO_AUTOSTART=1`, or `"remoteBroker": true` in `config.json`, to stop
+the CLI and the MCP server starting a broker. Use it on a host whose `chat.sock` is a
+forward to a broker elsewhere (docs/teleport.md §17.1); the MCP server waits and
+retries until the socket answers. When none is listening, a verb prints one stderr line starting `broker unavailable` and exits 69
 (`EX_UNAVAILABLE`), so a caller can tell a down broker from any other failure. Only
 `1` enables it. `agent-chat agent resume <name> --message-stdin` reads the resume
 message from stdin instead of `--message`, keeping the text out of `ps` and argv limits.
@@ -422,8 +424,12 @@ evidence across sessions of different vintages. Presence is unaffected.
 **Spawns stop when the machine is full.** `agent_spawn` refuses a headless spawn
 while `machineHeadlessAgents` (default 10) headless agents are live machine-wide,
 and any spawn while free memory (`kern.memorystatus_level`) is below
-`machineMemoryFreePercent` (default 15) percent. Both keys live in
-`~/.agent-chat/config.json`. Swap used is reported by `seats status` but never
+`machineMemoryFreePercent` (default 15) percent. On Linux it also refuses any
+spawn while CPU pressure (`/proc/pressure/cpu` "some avg60") is at or above
+`machineCpuPressurePercent` (default 40), code `machine_cpu_pressure`. It refuses
+any spawn, code `machine_resource_headroom`, at `machineTmpInodesPercent` (default 70) of `/tmp` inodes used, `machineTmpBytesPercent` (default 85) of `/tmp` bytes or
+`machineDiskBytesPercent` (default 90) of disk-root bytes. These keys
+live in `~/.agent-chat/config.json`. Swap used is reported by `seats status` but never
 refuses, because macOS keeps swap allocated after memory pressure ends. A reader
 that fails lets the spawn through. Details are in `docs/agent-teams.md` §11.3.
 

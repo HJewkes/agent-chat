@@ -32,7 +32,9 @@ Commands:
 
 Agent commands:
   watch [options] <name>     stream messages for a session that cannot receive channel pushes
+  heartbeat                  model-free wakes for a Monitor
   agent                      durable agents
+  accounts                   account placement for seats
   teleport                   teleport control
   handoff                    stored teleport handoffs
   profiles [name]            agent profiles available to spawn with
@@ -687,7 +689,9 @@ Commands:
                                   restart without "restart done". A latest journal line starting
                                   WRAP, PARKED or BUDGET-PAUSE stops both the wake and the resume
                                   until the seat logs an ordinary line. Pages tp-operator once per
-                                  live seat blocked on AskUserQuestion over 5 min (CC-1057). An
+                                  live seat blocked on AskUserQuestion over 5 min (CC-1057). On a
+                                  full run, files one human-queue notice for agents detached from
+                                  the broker past detachedAlert.thresholdMinutes (OWNER-2). An
                                   unparsable seat-watchdog.json is an error and the run does nothing
   status [options] <seat>         what a seat reads before it dispatches (CC-317), read-only:
                                   implementers, reviewers and planners against their caps, its other
@@ -753,6 +757,24 @@ Commands:
                                   coordinator-role agent the event log shows spawning, live or
                                   detached, on one space-separated line. Exits non-zero when
                                   events.db is unreadable or no coordinator is live
+  watch [options]                 the seat-watch wake gate (CC-1661, workflows pilot P1), one pass:
+                                  for each seat a live coordinator holds in the event log (re-read
+                                  each pass; book seats with none are skipped) build the state
+                                  packet from events.db, Shepherd and seats status, apply rules
+                                  R1-R5, and append one JSONL row per seat. Only --shadow runs: it
+                                  sends nothing and wakes nothing
+  held-relay [options]            one pass of the held-message relay: peer mail waiting past
+                                  heldRelay.thresholdMinutes for a coordinator (or a
+                                  heldRelay.recipients name) that has taken no turn since, filed as
+                                  one human-queue notice per message and deduped across passes. A
+                                  no-op until heldRelay.enabled
+  held-relay-install [options]    install the launchd job (systemd --user units on Linux) that runs
+                                  `seats held-relay` every heldRelay.everyMinutes on the broker host
+                                  (refused where config remoteBroker is true); the pass stays a
+                                  no-op until heldRelay.enabled
+  held-relay-uninstall [options]  stop the held-relay job and keep it from starting at login; on
+                                  Linux, also remove its units
+  held-relay-status [options]     launchd state of the held-relay job, or its systemd units on Linux
   help [command]                  display help for command
 
 === agent-chat seats watchdog
@@ -764,8 +786,9 @@ map of $AGENT_CHAT_HOME/seat-watchdog.json ({"stopped": {"<seat>": "<reason>"}};
 re-enable), a seat at its spend stop, or any seat while the owner seat has announced a broker
 restart without "restart done". A latest journal line starting WRAP, PARKED or BUDGET-PAUSE stops
 both the wake and the resume until the seat logs an ordinary line. Pages tp-operator once per live
-seat blocked on AskUserQuestion over 5 min (CC-1057). An unparsable seat-watchdog.json is an error
-and the run does nothing
+seat blocked on AskUserQuestion over 5 min (CC-1057). On a full run, files one human-queue notice
+for agents detached from the broker past detachedAlert.thresholdMinutes (OWNER-2). An unparsable
+seat-watchdog.json is an error and the run does nothing
 
 Options:
   --dry-run           print each seat decision; wake nothing, write nothing
@@ -949,6 +972,69 @@ Options:
   --db <value>  events.db to read (default: the broker home)
   -h, --help    display help for command
 
+=== agent-chat seats watch
+Usage: agent-chat seats watch [options]
+
+the seat-watch wake gate (CC-1661, workflows pilot P1), one pass: for each seat a live coordinator
+holds in the event log (re-read each pass; book seats with none are skipped) build the state packet
+from events.db, Shepherd and seats status, apply rules R1-R5, and append one JSONL row per seat.
+Only --shadow runs: it sends nothing and wakes nothing
+
+Options:
+  --shadow        record decisions only; required until delivery lands
+  --root <value>  autonomy directory holding charter.md and seats/
+  --dir <value>   where the <seat>.jsonl rows go (default: the XDG state dir)
+  --db <value>    events.db to read (default: the broker home)
+  -h, --help      display help for command
+
+=== agent-chat seats held-relay
+Usage: agent-chat seats held-relay [options]
+
+one pass of the held-message relay: peer mail waiting past heldRelay.thresholdMinutes for a
+coordinator (or a heldRelay.recipients name) that has taken no turn since, filed as one human-queue
+notice per message and deduped across passes. A no-op until heldRelay.enabled
+
+Options:
+  --dry-run      read only: list what would be noticed; sends, wakes and saves nothing, enabled or
+                 not
+  --now <value>  ISO instant to replay the pass at; needs --dry-run
+  --db <value>   events.db to read (default: the broker home)
+  -h, --help     display help for command
+
+=== agent-chat seats held-relay-install
+Usage: agent-chat seats held-relay-install [options]
+
+install the launchd job (systemd --user units on Linux) that runs `seats held-relay` every
+heldRelay.everyMinutes on the broker host (refused where config remoteBroker is true); the pass
+stays a no-op until heldRelay.enabled
+
+Options:
+  --dry-run                  print the plist and launchctl calls (units and systemctl calls on
+                             Linux); load nothing
+  --agent-chat-home <value>  the home the job runs against, over $AGENT_CHAT_HOME; on Linux a
+                             non-default home suffixes the unit names
+  -h, --help                 display help for command
+
+=== agent-chat seats held-relay-uninstall
+Usage: agent-chat seats held-relay-uninstall [options]
+
+stop the held-relay job and keep it from starting at login; on Linux, also remove its units
+
+Options:
+  --agent-chat-home <value>  the home the job runs against, over $AGENT_CHAT_HOME; on Linux a
+                             non-default home suffixes the unit names
+  -h, --help                 display help for command
+
+=== agent-chat seats held-relay-status
+Usage: agent-chat seats held-relay-status [options]
+
+launchd state of the held-relay job, or its systemd units on Linux
+
+Options:
+  --agent-chat-home <value>  the home the job runs against, over $AGENT_CHAT_HOME; on Linux a
+                             non-default home suffixes the unit names
+  -h, --help                 display help for command
+
 === agent-chat port
 Usage: agent-chat port [options] [command]
 
@@ -1076,6 +1162,16 @@ Commands:
                     memory, load, swap and pressure readings against the machine stop. `stopped` is
                     a hold, the machine stop or a source that cannot be read; an owner stop holds
                     only its own seat
+  costs [options]   what is running and what it costs (CC-1671): each live agent's CPU, peak RSS,
+                    children and TMPDIR files so far, then the median and p90 of each per profile
+                    and role over their last exits. Linux only; an agent reads "no sample yet" until
+                    the broker has sampled it
+  hold [options]    hold named lanes (CC-1692): the broker refuses agent_spawn and agent_resume from
+                    those lanes and from the workers they spawned until --until or `machine lift`;
+                    other lanes are unaffected. Kept in the stop file, listed by `machine status`.
+                    Only config.json's machineHoldOperators may hold
+  lift [options]    lift a lane hold (CC-1692): the named lanes, or every lane without --lanes. Only
+                    config.json's machineHoldOperators may lift
   help [command]    display help for command
 
 === agent-chat machine status
@@ -1096,23 +1192,61 @@ Options:
               machine, errors
   -h, --help  display help for command
 
+=== agent-chat machine costs
+Usage: agent-chat machine costs [options]
+
+what is running and what it costs (CC-1671): each live agent's CPU, peak RSS, children and TMPDIR
+files so far, then the median and p90 of each per profile and role over their last exits. Linux
+only; an agent reads "no sample yet" until the broker has sampled it
+
+Options:
+  --json      one object: running[], estimates[]
+  -h, --help  display help for command
+
+=== agent-chat machine hold
+Usage: agent-chat machine hold [options]
+
+hold named lanes (CC-1692): the broker refuses agent_spawn and agent_resume from those lanes and
+from the workers they spawned until --until or `machine lift`; other lanes are unaffected. Kept in
+the stop file, listed by `machine status`. Only config.json's machineHoldOperators may hold
+
+Options:
+  --lanes <value>   comma-separated lane (seat) names to hold
+  --until <value>   ISO time the hold ends
+  --reason <value>  why, shown in the refusal and in machine status
+  -h, --help        display help for command
+
+=== agent-chat machine lift
+Usage: agent-chat machine lift [options]
+
+lift a lane hold (CC-1692): the named lanes, or every lane without --lanes. Only config.json's
+machineHoldOperators may lift
+
+Options:
+  --lanes <value>  comma-separated lanes to lift (default: all)
+  -h, --help       display help for command
+
 === agent-chat host
 Usage: agent-chat host [options] [command]
 
 host launchers: machines a teleport can land a successor on
 
 Options:
-  -h, --help         display help for command
+  -h, --help                display help for command
 
 Commands:
-  serve [options]    run this machine as a host launcher (CC-951): announce it to the broker, answer
-                     its probes, and launch teleport successors here with the cwd and account the
-                     spec names; reconnects after a drop
-  list               the host launchers connected to the broker, with their platform and surfaces
-  install [options]  print, without writing or loading anything, the kept-alive launchd plist
-                     (systemd --user unit on Linux) that runs `host serve`, and the commands that
-                     install it; the owner runs them
-  help [command]     display help for command
+  serve [options]           run this machine as a host launcher (CC-951): announce it to the broker,
+                            answer its probes, and launch teleport successors here with the cwd and
+                            account the spec names; reconnects after a drop
+  list                      the host launchers connected to the broker, with their platform and
+                            surfaces
+  install [options]         print, without writing or loading anything, the kept-alive launchd plist
+                            (systemd --user unit on Linux) that runs `host serve`, and the commands
+                            that install it; the owner runs them
+  key-new [options] <host>  mint the broker-side launcher key for a host (idempotent) and optionally
+                            record a destination alias for it (CC-1646); prints the key path and the
+                            pull command for the launcher machine, never the key
+  help [command]            display help for command
 
 === agent-chat host serve
 Usage: agent-chat host serve [options]
@@ -1121,9 +1255,11 @@ run this machine as a host launcher (CC-951): announce it to the broker, answer 
 launch teleport successors here with the cwd and account the spec names; reconnects after a drop
 
 Options:
-  --host <name>  the machine name to announce; defaults to this machine's hostname, as sessions
-                 report it
-  -h, --help     display help for command
+  --host <name>    the machine name to announce; defaults to this machine's hostname, as sessions
+                   report it
+  --landing <dir>  where a successor lands when its cwd is missing on this machine (CC-1646);
+                   defaults to ~/agent-landing, and is announced only while it exists under home
+  -h, --help       display help for command
 
 === agent-chat host list
 Usage: agent-chat host list [options]
@@ -1143,6 +1279,16 @@ Options:
   --host <name>  the machine name to announce; defaults to this machine's hostname, as sessions
                  report it
   -h, --help     display help for command
+
+=== agent-chat host key-new
+Usage: agent-chat host key-new [options] <host>
+
+mint the broker-side launcher key for a host (idempotent) and optionally record a destination alias
+for it (CC-1646); prints the key path and the pull command for the launcher machine, never the key
+
+Options:
+  --alias <name>  destination name for agent_teleport, e.g. mac
+  -h, --help      display help for command
 
 === agent-chat debug
 Usage: agent-chat debug [options] [command]
@@ -1257,6 +1403,41 @@ Options:
   --once                print what is waiting and exit, instead of following
   -h, --help            display help for command
 
+=== agent-chat heartbeat
+Usage: agent-chat heartbeat [options] [command]
+
+model-free wakes for a Monitor
+
+Options:
+  -h, --help      display help for command
+
+Commands:
+  gate [options]  a model-free heartbeat: poll git refs and paths every --every minutes and print
+                  one line only when one changed, or a quiet line after --max-quiet minutes of no
+                  change. The first poll prints nothing. With --until-change it exits after that one
+                  line, for a background Bash call that wakes the model once; without, it streams
+                  for a Monitor. Defaults come from heartbeatGate in config.json
+  help [command]  display help for command
+
+=== agent-chat heartbeat gate
+Usage: agent-chat heartbeat gate [options]
+
+a model-free heartbeat: poll git refs and paths every --every minutes and print one line only when
+one changed, or a quiet line after --max-quiet minutes of no change. The first poll prints nothing.
+With --until-change it exits after that one line, for a background Bash call that wakes the model
+once; without, it streams for a Monitor. Defaults come from heartbeatGate in config.json
+
+Options:
+  --git <value>          repo[:ref], a git ref to watch, HEAD by default (repeatable)
+  --path <value>         a file or directory to watch (repeatable)
+  --every <minutes>      poll interval
+  --max-quiet <minutes>  print a quiet line after this long silent
+  --once                 one poll against the state file, then exit
+  --until-change         poll silently, then exit 0 after the first changed or quiet line
+  --state <file>         where the last fingerprint is kept (default with --once or --until-change:
+                         under $AGENT_CHAT_HOME)
+  -h, --help             display help for command
+
 === agent-chat agent
 Usage: agent-chat agent [options] [command]
 
@@ -1273,6 +1454,8 @@ Commands:
                                                keep its branch
   resume [options] <name>                      bring a stopped agent back on its own conversation
                                                (headless by default)
+  move-account [options] <account>             move a live session (default: this one) to another
+                                               account, resuming its same conversation
   worktrees [options]                          worktrees agent-chat is holding, and which nobody is
                                                using
   surface <name>                               bring a headless agent into a window you can answer
@@ -1293,6 +1476,7 @@ Options:
   --name <name>      only the agent with exactly this name
   --format <format>  line: one line per agent (name state profile id cwd)
   --include-retired  also list retired agents, which carry retired: true in --json
+  --all              also list headless sessions a cache directory left behind
   -h, --help         display help for command
 
 === agent-chat agent spawn
@@ -1301,21 +1485,28 @@ Usage: agent-chat agent spawn [options] <name> <profile> [brief...]
 start a new agent
 
 Options:
-  --briefing <slug|auto>  prepend an active-work initiative's orientation to the brief
-  --brief-stdin           read the brief from stdin, keeping it out of world-readable argv
-  --config-dir <path>     the Claude config dir, and therefore the account, to run it on
-  --task <id>             the task id the agent works on, recorded on its agent record
-  --role <role>           implementer, reviewer, fix-round-<n>, shepherd-review, planner or other
-  --surface <surface>     where it runs, overriding the profile's surface: headless, iterm-pane,
-                          iterm-tab, iterm-window, tmux-window
-  --spawned-as <who>      shepherd or burndown: the automation this spawn is on behalf of
-  --launched-by <who>     seat-watchdog or shepherd: the automation running this spawn as you; shown
-                          on the roster, grants nothing
-  --launch-reason <text>  why it launched, recorded with --launched-by
-  --remote-control        run with Remote Control (coordinator profiles only)
-  --host <machine>        the machine to launch on, a configured alias or a hostname (default: this
-                          one)
-  -h, --help              display help for command
+  --briefing <slug|auto>       prepend an active-work initiative's orientation to the brief
+  --brief-stdin                read the brief from stdin, keeping it out of world-readable argv
+  --config-dir <path>          the Claude config dir, and therefore the account, to run it on
+  --account <name|least-used>  the account to run it on by name, or least-used: the broker host's
+                               logged-in account with the most fresh headroom
+  --task <id>                  the task id the agent works on, recorded on its agent record
+  --role <role>                implementer, reviewer, fix-round-<n>, shepherd-review, planner or
+                               other
+  --slice <id>                 the plan slice of --task the agent runs, recorded on its spawn row
+  --route-override <reason>    why it keeps the named profile unrouted, recorded on its spawn row
+  --worktree <abs-path>        adopt this existing worktree: no new branch, no budget slot, and
+                               retire leaves it in place
+  --surface <surface>          where it runs, overriding the profile's surface: headless,
+                               iterm-pane, iterm-tab, iterm-window, tmux-window
+  --spawned-as <who>           shepherd or burndown: the automation this spawn is on behalf of
+  --launched-by <who>          seat-watchdog or shepherd or autoresearch: the automation running
+                               this spawn as you; shown on the roster, grants nothing
+  --launch-reason <text>       why it launched, recorded with --launched-by
+  --remote-control             run with Remote Control (coordinator profiles only)
+  --host <machine>             the machine to launch on, a configured alias or a hostname (default:
+                               this one)
+  -h, --help                   display help for command
 
 === agent-chat agent retire
 Usage: agent-chat agent retire [options] [name...]
@@ -1351,12 +1542,23 @@ Options:
   --surface <value>        where it comes back: headless, iterm-pane, iterm-tab, iterm-window,
                            tmux-window
   --remote-control         run with Remote Control (coordinator profiles only; ignored headless)
-  --launched-by <value>    seat-watchdog or shepherd: the automation running this resume as you;
-                           grants nothing
+  --launched-by <value>    seat-watchdog or shepherd or autoresearch: the automation running this
+                           resume as you; grants nothing
   --launch-reason <value>  why it resumed, recorded with --launched-by
   --host <value>           the machine to resume on, through its host launcher (default: the
                            broker's)
   -h, --help               display help for command
+
+=== agent-chat agent move-account
+Usage: agent-chat agent move-account [options] <account>
+
+move a live session (default: this one) to another account, resuming its same conversation
+
+Options:
+  --name <value>  the session to move (default: the one CLAUDE_CODE_SESSION_ID names)
+  --force         lift the usage ceilings only; every other refusal stands
+  --dry-run       run every account check and end nothing
+  -h, --help      display help for command
 
 === agent-chat agent worktrees
 Usage: agent-chat agent worktrees [options]
@@ -1389,6 +1591,34 @@ Options:
   --accounts        one line per account config dir: both rate-limit windows, resets and reading age
   --json            with --accounts, the same rows as one JSON array
   -h, --help        display help for command
+
+=== agent-chat accounts
+Usage: agent-chat accounts [options] [command]
+
+account placement for seats
+
+Options:
+  -h, --help       display help for command
+
+Commands:
+  guard [options]  move each idle seat whose seat file declares `account: least-used` to the
+                   least-used account when its own is at the five_hour ceiling or 90% seven_day and
+                   the target has 15 points more seven_day headroom; 60 min dwell, no move back
+                   before the tripping reset, one owner notice per episode with no target
+  help [command]   display help for command
+
+=== agent-chat accounts guard
+Usage: agent-chat accounts guard [options]
+
+move each idle seat whose seat file declares `account: least-used` to the least-used account when
+its own is at the five_hour ceiling or 90% seven_day and the target has 15 points more seven_day
+headroom; 60 min dwell, no move back before the tripping reset, one owner notice per episode with no
+target
+
+Options:
+  --dry-run       print each decision; move nothing, notify nothing, write nothing
+  --root <value>  autonomy directory holding charter.md and seats/
+  -h, --help      display help for command
 
 === agent-chat teleport
 Usage: agent-chat teleport [options] [command]
@@ -1550,7 +1780,9 @@ run `codex app-server` and deliver agent-chat messages to its thread: a steer wh
 new turn when idle; exits with the app-server exit code (CC-1523)
 
 Options:
-  --name <name>      register the session under this name, so peers can address it
+  --name <name>      register the session under this name, so peers can address it and the next run
+                     under it gets what this one left undelivered; a run without a name would lose
+                     that, so one is refused (CC-1684)
   --resume <thread>  resume this Codex thread instead of starting one
   --wake-cap <n>     at most n idle wakes per hour; uncapped by default
   --codex <path>     the codex executable (default: "codex")
@@ -1649,11 +1881,12 @@ Usage: agent-chat leak-guard [options] [command]
 hooks Claude Code runs for the leak guard
 
 Options:
-  -h, --help      display help for command
+  -h, --help          display help for command
 
 Commands:
-  pretool         deny a tool call that would bypass the leak scan or post a finding
-  help [command]  display help for command
+  pretool [options]   deny a tool call that would bypass the leak scan or post a finding
+  posttool [options]  block with a reason once a file a later shell sources changed
+  help [command]      display help for command
 
 === agent-chat leak-guard pretool
 Usage: agent-chat leak-guard pretool [options]
@@ -1661,7 +1894,17 @@ Usage: agent-chat leak-guard pretool [options]
 deny a tool call that would bypass the leak scan or post a finding
 
 Options:
-  -h, --help  display help for command
+  --integrity <nonce>  also deny once a file a later shell sources changed (TP-4256)
+  -h, --help           display help for command
+
+=== agent-chat leak-guard posttool
+Usage: agent-chat leak-guard posttool [options]
+
+block with a reason once a file a later shell sources changed
+
+Options:
+  --integrity <nonce>  the launch nonce the broker minted
+  -h, --help           display help for command
 
 === agent-chat seat-hook
 Usage: agent-chat seat-hook [options] <phase>

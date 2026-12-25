@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import net from 'node:net'
 import path from 'node:path'
-import { clearSuperseded, markSuperseded, writeLaunchFiles } from '../agents/launch-files.js'
+import { clearSuperseded, markSuperseded, OFF_BROKER, writeLaunchFiles } from '../agents/launch-files.js'
 import { surfaceFor } from '../agents/launcher.js'
 import { SENSITIVE_DIRS } from '../agents/spawn-cwd.js'
 import { findTranscript } from '../agents/transcript.js'
@@ -12,12 +12,14 @@ import type { HostAnswer } from '../broker/host-directory.js'
 import { LAUNCH_TIMEOUT_MS } from '../broker/host-directory.js'
 import { helloProof, ownKey } from '../broker/launcher-key.js'
 import { cliEntry } from '../paths.js'
+import { ownBuildCommit, shortCommit } from '../build-commit.js'
 import {
   encode,
   lineReader,
   SURFACE_NAMES,
   type ClientMessage,
   type HostProbe,
+  type HostProbeMissing,
   type RemoteLaunch,
   type ServerMessage,
   type SurfaceName,
@@ -49,6 +51,8 @@ export interface LauncherIdentity {
   host: string
   platform: NodeJS.Platform
   surfaces: SurfaceName[]
+  /** CC-1646: the dir a successor lands in when its own cwd is missing here; announced only if usable. */
+  landing?: string
 }
 
 export interface LauncherDeps {
@@ -63,6 +67,8 @@ export interface LauncherDeps {
   readKey(): string | null
   /** CC-1062: the shared executor's view of this machine, for a `host_spawn`. */
   spawnHost: SpawnHost
+  /** CC-1728: the commit this machine's dist was built from, announced so the broker can report drift. */
+  buildCommit?: string | undefined
 }
 
 /** Answered before the broker's own launch window closes, so an answer is not lost to its timeout. */
@@ -161,11 +167,21 @@ function resumeAnswer(paths: LocalPaths, sessionId: string, host: string, homeDi
   return { ok: false, reason: transcriptRefusal(transcript, sessionId, host), transcript }
 }
 
+/** CC-1646: the probed path that is not here at all, as against one refused for where it resolves. */
+function missingPath(probe: HostProbe): HostProbeMissing | undefined {
+  if (realDir(probe.cwd) === undefined) return 'cwd'
+  if (probe.configDir !== undefined && realDir(probe.configDir) === undefined) return 'configDir'
+  return undefined
+}
+
 export function answerProbe(probe: HostProbe, identity: LauncherIdentity, deps: LauncherDeps): HostAnswer {
   const surface = surfaceReason(probe.surface, identity)
   if (surface !== undefined) return refused(surface)
   const paths = resolvePaths(probe, deps.homeDir)
-  if (typeof paths === 'string') return refused(paths)
+  if (typeof paths === 'string') {
+    const missing = missingPath(probe)
+    return missing === undefined ? refused(paths) : { ...refused(paths), missing }
+  }
   if (probe.resumeSession === undefined) return { ok: true }
   return resumeAnswer(paths, probe.resumeSession, identity.host, deps.homeDir)
 }
@@ -297,24 +313,54 @@ export const defaultLauncherDeps = (homeDir: string): LauncherDeps => ({
   homeDir,
   cliEntry: cliEntry(),
   env: process.env,
-  writeFiles: writeLaunchFiles,
+  writeFiles: (plan, mcpConfig) => void writeLaunchFiles(plan, mcpConfig, undefined, OFF_BROKER),
   launch: async (surface, plan) => void (await surfaceFor(surface).launch(plan)),
   markSuperseded,
   clearSuperseded,
   readKey: ownKey,
   spawnHost: { ...defaultSpawnHost(), homeDir },
+  buildCommit: ownBuildCommit(),
 })
 
 type Log = (line: string) => void
 
+/** The accepted-hello line, which names a build drift the broker has also reported (CC-1728). */
+export function helloAccepted(
+  identity: LauncherIdentity,
+  own: string | undefined,
+  broker: string | undefined,
+): string {
+  const line = `launching for ${identity.host} (${identity.surfaces.join(', ')})`
+  if (broker === undefined || own === broker) return line
+  return `${line}; this build is ${shortCommit(own)} but the broker runs ${shortCommit(broker)}: rebuild agent-chat here`
+}
+
 /** A broker older than CC-1063 ignores `host_challenge`; give up rather than wait forever. */
 export const CHALLENGE_TIMEOUT_MS = 10_000
 
+/**
+ * CC-1646: the landing dir by its real path, checked on every connect so one made after the launcher
+ * started is announced on its next connect; one missing, outside home or under a credential dir is not.
+ */
+export function announcedLanding(identity: LauncherIdentity, homeDir: string): string | undefined {
+  if (identity.landing === undefined) return undefined
+  const local = localPath('landing dir', identity.landing, homeDir)
+  return 'real' in local ? local.real : undefined
+}
+
 /** The hello for this nonce, proved with the key on disk now, so a rotated key needs no restart. */
 function provedHello(identity: LauncherIdentity, deps: LauncherDeps, nonce: string): ClientMessage {
+  const { landing: _requested, ...announced } = identity
+  const landing = announcedLanding(identity, deps.homeDir)
+  const hello = {
+    t: 'host_hello' as const,
+    ...announced,
+    ...(landing === undefined ? {} : { landing }),
+    ...(deps.buildCommit === undefined ? {} : { commit: deps.buildCommit }),
+  }
   const key = deps.readKey()
-  if (key === null) return { t: 'host_hello', ...identity }
-  return { t: 'host_hello', ...identity, proof: helloProof(key, identity.host, nonce) }
+  if (key === null) return hello
+  return { ...hello, proof: helloProof(key, identity.host, nonce) }
 }
 
 /**
@@ -348,7 +394,7 @@ export function serveConnection(
         return link.send(provedHello(identity, deps, frame.nonce))
       }
       if (frame.t === 'host_hello_result') {
-        if (frame.ok) return log(`launching for ${identity.host} (${identity.surfaces.join(', ')})`)
+        if (frame.ok) return log(helloAccepted(identity, deps.buildCommit, frame.brokerCommit))
         return end(`the broker refused this launcher: ${frame.reason ?? 'no reason given'}`)
       }
       void handleHostFrame(frame, identity, deps, link).catch(err =>

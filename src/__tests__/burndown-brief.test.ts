@@ -150,6 +150,14 @@ describe('brief writer brief (CC-939)', () => {
     }
   })
 
+  it('tells the planner to quote the throughput forecast for the parent id (CC-1694)', () => {
+    for (const brief of [plannerBrief(task()), briefWriterBrief(task())]) {
+      expect(brief).toContain('titan-miner throughput forecast --parent CC-900 --json')
+      expect(brief).toContain('p50 and p80 implementer agent-hours and USD')
+      expect(brief).toContain('"no forecast"')
+    }
+  })
+
   it('makes a publish its own dep-linked task in both plan briefs (CC-987)', () => {
     for (const brief of [plannerBrief(task()), briefWriterBrief(task())]) {
       expect(brief).toContain('its own task tagged ops:publish')
@@ -352,9 +360,9 @@ describe('the worker hands its PR to Shepherd (TP-468)', () => {
 describe('a burndown worker on a busy machine (CC-803)', () => {
   const slice = { n: 'b', title: 'Wire it', planPath: '/aw/p.md' }
   const machineRule =
-    'run named tests and the scoped pre-push checks above only, as ' +
-    "`timeout 300 npx vitest run <files> --testTimeout=20000` (or the repo's equivalent); " +
-    "never the full suite, `npm run verify` or the repo's whole verify chain, and never `run_in_background`."
+    "run the scoped pre-push checks above and the repo's `test:affected` script, or named test files as " +
+    "`timeout 300 npx vitest run <files> --testTimeout=20000` (or the repo's equivalent), only; " +
+    "never the bare full suite, `npm run verify` or the repo's whole verify chain, and never `run_in_background`."
 
   it('limits a plain and a slice worker to named tests and the scoped pre-push checks', () => {
     expect(workerBrief(task())).toContain(machineRule)

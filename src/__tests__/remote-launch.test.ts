@@ -226,6 +226,19 @@ describe('building a spawn on the host that launches it', () => {
     expect(bogus.written[0]?.plan.env.CLAUDE_CODE_PROMPT_CACHE_TTL).toBe('3600')
   })
 
+  // Mutation caught: dropping pushPolicy from profileOf, or carrying it without the isPushPolicy check.
+  it('keeps the shared hooks dir only for a carried scan-only opt-out, and gives a bogus value no-rewrite (CC-1633, CC-1650)', () => {
+    const optOut = fakeHost()
+    const bogus = fakeHost()
+
+    prepareRemoteSpawn(spec({ profile: { ...spec().profile, pushPolicy: 'scan-only' } }), optOut.host)
+    prepareRemoteSpawn(spec({ profile: { ...spec().profile, pushPolicy: 'x=1' as never } }), bogus.host)
+
+    const hooks = path.join(root, 'agent-chat', 'git-hooks')
+    expect(optOut.written[0]?.plan.env.GIT_CONFIG_VALUE_0).toBe(hooks)
+    expect(bogus.written[0]?.plan.env.GIT_CONFIG_VALUE_0).toBe(path.join(hooks, 'no-rewrite'))
+  })
+
   it("passes the spec's model, a teleport's carried one included, as --model (CC-1166)", () => {
     const carried = fakeHost()
     const inherited = fakeHost()
