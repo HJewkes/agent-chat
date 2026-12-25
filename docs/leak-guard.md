@@ -331,14 +331,56 @@ the scan by habit or by following a stale instruction. The pre-push hook and, on
 burndown backstop are what catch a leak.
 
 It denies a Bash command when any simple command in it, after `env`, `command`, `exec`, `nohup`,
-`nice`, `timeout`, `caffeinate`, `coproc`, `sudo`, zsh's `noglob`, `nocorrect` and `repeat <n>`,
+`nice`, `timeout`, `caffeinate`, `coproc`, `sudo`, the other privilege wrappers below, zsh's `noglob`, `nocorrect` and `repeat <n>`,
 `if`/`then` and other prefixes are stripped, is one of these. A wrapper is known by its base name, so
-`/usr/bin/nice` is stripped like `nice`. Under `sudo` the guard treats the directory and config as
+`/usr/bin/nice` is stripped like `nice`. The options of `nice`, `timeout`, `stdbuf`, `ionice`,
+`caffeinate` and `exec` are read the way their getopt reads them (long-name prefixes, `--opt value`,
+short clusters such as `-it 5` whose value letter takes the next word), so a value is never read as
+the command. Under `sudo` the guard treats the directory and config as
 unknown, because sudo resets HOME and `-D`, `-R` and `-i` move the cwd; a `sudo` long option it does
-not know, an option word the shell expands, or a bare `-h` before another word (`--help` or `--host`,
+not know, an option word or option value the shell expands (an empty `$U` in `sudo -u $U` shifts the
+command word, CC-1291), or a bare `-h` before another word (`--help` or `--host`,
 by sudo version) denies. `sudo -s`, `-i`, `--shell` and `--login` run a shell, so the guard checks
 `sh -c` on the words joined and escaped as sudo does, or the shell's stdin when no words follow;
 an expansion or xargs input among those words denies (CC-1209).
+
+`sudo-rs` and `sudo.ws`, the names sudo has where sudo-rs is the default, are read as `sudo`.
+`doas`, `run0`, `systemd-run` (the binary `run0` links to), `pkexec`, `su`, `su-rs`, `runuser`,
+`setpriv` and `machinectl shell` are stripped the same way, their options read from per-wrapper
+tables (`src/leak-guard/privilege-wrappers.ts`). An option a table does not know, an option missing
+its value, or an option word or value the shell expands denies. A word holding `$` behind
+`systemd-run` denies, since systemd-run expands it from the unit's environment. On `systemd-run` and
+`run0` a `-p`/`--property` unit property denies unless it is on an allow-list of resource and timing
+properties (`MemoryMax`, `CPUQuota`, `Nice` and the like), since others such as `ExecStartPre` or
+`StandardInputText` set what runs or feed it; `--path-property`, `--socket-property` and
+`--timer-property` always deny. `runuser -u <user>` runs its words as the command, with no shell;
+without `-u` it reads as `su`. `machinectl shell [host] <command>` runs the words after the machine
+name; its other verbs run no command. `su -c '<line>'`, `doas -s`, `run0 -i` and `--via-shell`, and a
+bare `su`, `run0` or `pkexec` run a shell, so the guard checks that shell's script or its stdin, with
+the `$SHELL` rule below; xargs input to one denies. `sg <group> [-c] <command>` runs its one command
+in a shell, so the guard checks it as a script; a second candidate command (util-linux and shadow
+pick differently) or any word the shell expands denies. `newgrp`, the binary `sg` links to, is read
+the same way; with no command it runs a shell on stdin, which the guard checks. `capsh` runs nothing unless `--` or `-+`
+hands the words after it to bash or a `--shell=` shell, which the guard checks; a `--shell=` that is
+not a shell, an option capsh does not list, or an expanded word denies (CC-1602). `gosu`, `su-exec`,
+`chpst`, `setuidgid` and `s6-setuidgid` are not covered.
+
+Behind any of these wrappers, a `git push` (any flags, through `sh -c`, `eval`, xargs, env or
+`find -exec`) and any `gh` or `agent-chat gh-write`, reads included, deny outright. sudo's
+`env_reset` and `secure_path` drop the `GIT_CONFIG_*` hooks path and the git and gh shim
+directories, so the pre-push scan, the push-time shim and gh-write's scan never run, and gh reads the
+target user's config. That the other wrappers drop them the same way through their own environment
+resets is UNVERIFIED; plain `su`, `systemd-run --scope` and `setpriv` without `--reset-env` keep most
+of the environment but still run as the target user. The guard denies under every one either way. A
+stronger reason (`--no-verify`, a `GIT_CONFIG_*` assignment) is still reported first. A command
+beside the wrapped one on the line is not affected (CC-1218).
+
+For the same reason, behind any of these wrappers the guard denies what it cannot read instead of
+leaving it to those run-time checks. A command word that is an expansion (`sudo $(echo git push)`,
+``sudo `echo git` push``, `CMD='git push'; doas $CMD`, also inside `sudo sh -c` or after
+`sudo env` or `sudo nice`) denies on a line that may reach git or gh, so `doas $EDITOR /etc/hosts`
+stays allowed. A literal git with no subcommand word, as in `sudo git --version`, runs none and is
+allowed (CC-1218).
 
 util-linux's `setsid`, `flock <file>`, `taskset <mask>`, `chrt <priority>`, `script` and `unshare`
 are stripped too, their options read from util-linux 2.41's tables (CC-1414). An option missing
@@ -365,36 +407,57 @@ exports, and the hook env. A `SHELL` outside the guard's shell list, or one it c
 on the line in a way it cannot follow, or after `source`), denies on a line that may reach git or gh. Under `unshare` the directory is unknown, since `-R` and `-w` move it. BSD and
 macOS `script [file [command ...]]`, which runs its trailing words, is not covered. `sudo -s` and `--shell` run `$SHELL` too and get the same rule; `sudo -i` runs the passwd-entry shell, so a `SHELL` on the line does not change it.
 
-| Denied                                                                                                                                                                                                                                          | Why                                                         |
-| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
-| `git push` with `--no-verify`, or its abbreviations `--no-veri` and `--no-verif`, anywhere before `--`                                                                                                                                          | skips the pre-push hook                                     |
-| `git -c` or `--config-env` on `core.hooksPath` or any `alias.*` key                                                                                                                                                                             | command-line config beats the guard's environment           |
-| `git -c` or `--config-env` on `include.path` or `includeIf.<cond>.path` whose file sets `core.hooksPath`                                                                                                                                        | an included file is command-line config too                 |
-| `git -c` or `--config-env` with a key or variable name the guard cannot read, before a hook-running subcommand (below)                                                                                                                          | an unread value may be `include.path` or `core.hooksPath`   |
-| a git word that may be an alias, on a line that writes git config (below)                                                                                                                                                                       | the alias lookup reads config before the line changes it    |
-| a `GIT_CONFIG*` assignment, `export`, `export -n`, `unset`, `declare` or `env -u`                                                                                                                                                               | removes or overrides the guard's `core.hooksPath`           |
-| `env -i` or `env -`                                                                                                                                                                                                                             | clears the environment, guard included                      |
-| `git config` writing or unsetting `core.hooksPath`, or writing a value that holds `--no-verify`                                                                                                                                                 | a hooks path or alias in shared repo config                 |
-| any mention of the guard's hook directory or the private term list; an edit tool writing to either                                                                                                                                              | rewriting the hook or emptying the term list                |
-| `gh pr` or `gh issue` `create`, `edit`, `comment`, `review` or `merge` whose title or body has a finding                                                                                                                                        | the text is public the moment it is posted                  |
-| one of those commands, or `gh api`, with an argument or body file the guard cannot be sure of                                                                                                                                                   | the guard would scan one text and gh post another           |
-| `gh api` whose `-f`, `-F` or `--input` values have a finding                                                                                                                                                                                    | the same text by another route                              |
-| a command word that is an expansion, followed by the words of one of those gh commands                                                                                                                                                          | `$G pr create` may run gh unscanned                         |
-| a command word that is an expansion, followed by a command that any row above denies                                                                                                                                                            | `$E gh pr create` runs gh when `E` is empty                 |
-| `eval` of text the guard cannot be sure of, on a command line that names `git` or `gh`                                                                                                                                                          | the text may be a push or a gh command                      |
-| a command git runs for its subcommand that a row above denies, or that the guard cannot read (below)                                                                                                                                            | `git rebase -x` runs a shell command unseen                 |
-| `git -c` or `--config-env` on an include, or with a key the guard cannot read, before a command git runs (below)                                                                                                                                | git passes it on to every git that command runs             |
-| `git -c` on a key whose value git runs as a program, when the value is a line a row above denies (below)                                                                                                                                        | `core.pager="git push --no-verify"` runs on `git log`       |
-| `git -c` or `--config-env` on such a key with a value the guard cannot read, or with a key it cannot read, on any git                                                                                                                           | the value may be a push with hooks off                      |
-| a program-running env var (`GIT_PAGER`, `GIT_EDITOR`, `GIT_SSH_COMMAND`, `MANPAGER` and kin, below) on a line that runs git: a plain literal assignment whose value a row above denies, or any other use but a read                             | git runs the value as a pager, editor or ssh command        |
-| an `ext::` transport in any git word or config value whose decoded shell command a row above denies (below)                                                                                                                                     | `protocol.ext.allow` lets `ext::` run a shell command       |
-| a gh alias whose body a row above denies, when `gh alias set` stores it or `gh <alias>` runs it; `gh alias import`, a body or argument the guard cannot read, or a line that writes gh config or moves its home (below)                         | `gh alias set x '!git push --no-verify'` runs git unseen    |
-| `GIT_ALLOW_PROTOCOL` listing `ext` on any line; unreadable or unset on a line that runs git; `git config` on `protocol.allow` or `protocol.ext.allow` but `never`; an unread remote URL or config key (below)                                   | a later git runs `ext::` as shell                           |
-| a gh extension (`gh <word>` that is no gh command or alias, `gh extension exec`); `gh repo clone`, `gh repo fork --clone` or `gh gist clone` git flags after `--` that a row above denies as `git clone`, or that the guard cannot read (below) | `gh repo clone o/r -- -c core.pager=<push>` runs git unseen |
-| a git or gh command run by `xargs` that a row above denies with the words xargs adds read as unreadable; a `git push` there unless a literal `--` comes before those words (below)                                                              | `echo --no-verify \| xargs git push` skips the hook         |
-| `ssh`, `scp` or `sftp` with an `-o` keyword ending in `Command`, a `-F` file other than `/dev/null`, scp or sftp `-S` or `-D`, or an unread option word, anywhere, `GIT_SSH_COMMAND` and `core.sshCommand` included (below)                     | `ssh -oProxyCommand=<push> h` runs a command unseen         |
-| `BASH_ENV`, `ENV`, `ZDOTDIR`, `GIT_EXEC_PATH` or `GIT_TEMPLATE_DIR` used other than by a read or an unset, on a line that may reach git or gh (below)                                                                                           | `BASH_ENV=/tmp/rc bash -c "gh zz"` sources an unread file   |
-| `git -c` or `--config-env` on `safe.directory` or `init.templateDir`, a `git config` write or section rename to either, `git init` or `clone --template=<dir>` (any prefix), or `git --exec-path=<dir>` (below)                                 | `git init --template=/t r` copies an unread hook or alias   |
+`prlimit`, GNU `time` (a bare `time` is read both ways and denies if either reading does: as GNU
+time, which dash, a quote, a pipe or `command` give, and as the bash and zsh keyword, which skips
+every option word, since a word such as `-o` after it is a command that may run the rest),
+`numactl`, `nsenter`, `chroot <root>`, `setarch [<arch>]` and its `linux32`, `linux64`, `i386`,
+`x86_64` and `uname26` names, `enosys`, `uclampset`, `coresched <function>` and `busybox setsid`
+are read the same way, each from its own binary's getopt string (CC-1424). `nsenter`, `chroot`
+and `setarch` with no command run a shell, read as one reading stdin. `coresched` permutes, so its
+command is read only when it ends the line with no option among it, and a `chroot` command word
+starting with `-` denies, since uutils' chroot may read it as an option. `scriptlive`, which types a
+log file into what it runs, and `busybox` with an applet other than `setsid` and those below, deny on a line that may
+reach git or gh.
+
+`busybox` runs the applet its first word names, by basename, so `busybox /bin/sh` runs `sh`. Its
+`sh`, `ash`, `env`, `timeout` and `xargs` applets are checked as the command they name, each of
+which stops at its first operand and takes a subset of the GNU options: `busybox sh -c TEXT` and
+`busybox env git push` read as `sh -c TEXT` and `env git push` do. `ash`, busybox's shell and
+Alpine's `/bin/ash`, is a checked shell like `sh` (CC-1342).
+
+| Denied                                                                                                                                                                                                                                                                                                                                    | Why                                                         |
+| ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
+| `git push` with `--no-verify`, or its abbreviations `--no-veri` and `--no-verif`, anywhere before `--`                                                                                                                                                                                                                                    | skips the pre-push hook                                     |
+| `git -c` or `--config-env` on `core.hooksPath` or any `alias.*` key                                                                                                                                                                                                                                                                       | command-line config beats the guard's environment           |
+| `git -c` or `--config-env` on `include.path` or `includeIf.<cond>.path` whose file sets `core.hooksPath`                                                                                                                                                                                                                                  | an included file is command-line config too                 |
+| `git -c` or `--config-env` with a key or variable name the guard cannot read, before a hook-running subcommand (below)                                                                                                                                                                                                                    | an unread value may be `include.path` or `core.hooksPath`   |
+| a git word that may be an alias, on a line that writes git config (below)                                                                                                                                                                                                                                                                 | the alias lookup reads config before the line changes it    |
+| a `GIT_CONFIG*` assignment, `export`, `export -n`, `unset`, `declare` or `env -u`                                                                                                                                                                                                                                                         | removes or overrides the guard's `core.hooksPath`           |
+| `env -i` or `env -`                                                                                                                                                                                                                                                                                                                       | clears the environment, guard included                      |
+| `git config` writing or unsetting `core.hooksPath`, or writing a value that holds `--no-verify`                                                                                                                                                                                                                                           | a hooks path or alias in shared repo config                 |
+| any mention of the guard's hook directory or the private term list; an edit tool writing to either                                                                                                                                                                                                                                        | rewriting the hook or emptying the term list                |
+| `gh pr` or `gh issue` `create`, `edit`, `comment`, `review` or `merge` whose title or body has a finding                                                                                                                                                                                                                                  | the text is public the moment it is posted                  |
+| one of those commands, or `gh api`, with an argument or body file the guard cannot be sure of                                                                                                                                                                                                                                             | the guard would scan one text and gh post another           |
+| `gh api` whose `-f`, `-F` or `--input` values have a finding                                                                                                                                                                                                                                                                              | the same text by another route                              |
+| a command word that is an expansion, followed by the words of one of those gh commands                                                                                                                                                                                                                                                    | `$G pr create` may run gh unscanned                         |
+| a command word that is an expansion, followed by a command that any row above denies                                                                                                                                                                                                                                                      | `$E gh pr create` runs gh when `E` is empty                 |
+| a command word that is an expansion, then an expansion where git's subcommand sits, or a command word that may split (`${=X}`, unquoted `$X`), with a word anywhere after, even past a `--`, that is or may expand to `--no-verify` or a `core.hooksPath`, `alias.*`, `include.path` or `includeIf.*.path` key (`core.hooks$K`) (CC-1322) | `$X $Y --no-verify` is a push that skips the hook           |
+| a command word that is an expansion run as a shell, whose `-c` string or fed text a row above denies, or whose fed text the guard cannot read                                                                                                                                                                                             | `b=bash; echo '<push>' \| $b` runs it                       |
+| `eval` of text the guard cannot be sure of, on a command line that names `git` or `gh`; a `trap` action or `mapfile -C` callback it cannot read, on a line that may reach either                                                                                                                                                          | the text may be a push or a gh command                      |
+| a command git runs for its subcommand that a row above denies, or that the guard cannot read (below)                                                                                                                                                                                                                                      | `git rebase -x` runs a shell command unseen                 |
+| `git -c` or `--config-env` on an include, or with a key the guard cannot read, before a command git runs (below)                                                                                                                                                                                                                          | git passes it on to every git that command runs             |
+| `git -c` on a key whose value git runs as a program, when the value is a line a row above denies (below)                                                                                                                                                                                                                                  | `core.pager="git push --no-verify"` runs on `git log`       |
+| `git -c` or `--config-env` on such a key with a value the guard cannot read, or with a key it cannot read, on any git                                                                                                                                                                                                                     | the value may be a push with hooks off                      |
+| a program-running env var (`GIT_PAGER`, `GIT_EDITOR`, `GIT_SSH_COMMAND`, `MANPAGER` and kin, below) on a line that runs git: a plain literal assignment whose value a row above denies, or any other use but a read                                                                                                                       | git runs the value as a pager, editor or ssh command        |
+| an `ext::` transport in any git word or config value whose decoded shell command a row above denies (below)                                                                                                                                                                                                                               | `protocol.ext.allow` lets `ext::` run a shell command       |
+| a gh alias whose body a row above denies, when `gh alias set` stores it or `gh <alias>` runs it; `gh alias import`, a body or argument the guard cannot read, or a line that writes gh config or moves its home (below)                                                                                                                   | `gh alias set x '!git push --no-verify'` runs git unseen    |
+| `GIT_ALLOW_PROTOCOL` listing `ext` on any line; unreadable or unset on a line that runs git; `git config` on `protocol.allow` or `protocol.ext.allow` but `never`; an unread remote URL or config key (below)                                                                                                                             | a later git runs `ext::` as shell                           |
+| a gh extension (`gh <word>` that is no gh command or alias, `gh extension exec`); `gh repo clone`, `gh repo fork --clone` or `gh gist clone` git flags after `--` that a row above denies as `git clone`, or that the guard cannot read (below)                                                                                           | `gh repo clone o/r -- -c core.pager=<push>` runs git unseen |
+| a git or gh command run by `xargs` that a row above denies with the words xargs adds read as unreadable; a `git push` there unless a literal `--` comes before those words (below)                                                                                                                                                        | `echo --no-verify \| xargs git push` skips the hook         |
+| `ssh`, `scp` or `sftp` with an `-o` keyword ending in `Command`, a `-F` file other than `/dev/null`, scp or sftp `-S` or `-D`, or an unread option word, anywhere, `GIT_SSH_COMMAND` and `core.sshCommand` included (below)                                                                                                               | `ssh -oProxyCommand=<push> h` runs a command unseen         |
+| `BASH_ENV`, `ENV`, `ZDOTDIR`, `GIT_EXEC_PATH` or `GIT_TEMPLATE_DIR` used other than by a read or an unset, on a line that may reach git or gh (below)                                                                                                                                                                                     | `BASH_ENV=/tmp/rc bash -c "gh zz"` sources an unread file   |
+| `PATH`, `LD_*`, `DYLD_*` or other command-lookup state set to a value the guard cannot read, a write to zsh's `path` or a command, function or alias table, or `hash` given an unread word, on a line that may reach git (below)                                                                                                          | `LD_PRELOAD="$X" git push` loads an unread library          |
+| `git -c` or `--config-env` on `safe.directory` or `init.templateDir`, a `git config` write or section rename to either, `git init` or `clone --template=<dir>` (any prefix), or `git --exec-path=<dir>` (below)                                                                                                                           | `git init --template=/t r` copies an unread hook or alias   |
 
 For a worker, any agent whose `AGENT_CHAT_ROLE` is not `coordinator` (CC-1094), the guard also
 denies any mention of `.agent-chat/profiles`, `.agent-chat/config.json`, `.agent-chat/hooks.json`
@@ -420,6 +483,38 @@ parsed words, is or may be `git` or `gh`; put such a command on a line of its ow
 as `(ok)` and `*(.)`, `for ((i=0;i<3;i++))`, a `(` at command position, a case pattern, a `[[ ]]`
 operand, `name()`, `x=(` and a comment are not unsettled. The splitter has no bash mode: bash reports
 a syntax error for most of these lines and runs nothing.
+
+A case pattern's `)` must not end a `$( )`, `<( )`, backticks or a subshell early (CC-1324), or a
+command after the case reads as part of a string. Inside such a span the splitter reads only the
+case grammar bash and zsh share: `case WORD in` as one command, patterns with `|` and an optional
+`(`, the terminators `;;`, `;&` and `;;&`, and `esac`. Any other case form there makes the line
+unreadable, so it is denied, whatever it runs:
+
+- T1: zsh's `;|` terminator, in a case or not.
+- T2: a reserved `case` whose subject is not followed by an unquoted `in` in the same command, as in
+  zsh's `case w {`, `case w;in` and `case w;{`, and a newline before the `in`, which bash takes too.
+- T3: any unquoted `{` or `}` while a case opened in the span is open, at any place in a word, so a
+  `{ }` group or brace expansion in a case body. zsh reserves a `}` that ends a word (`echo a}`)
+  and closes a case at it, so only `esac` closes one.
+- T4: a `case` the splitter reads as an argument, as after zsh's `repeat 1` or in `() {`, whose
+  subject is followed by `in` or a word starting with `{`, past comments, joined lines and separators.
+- T5: a `(` in a pattern other than its optional leading one, as in zsh's glob groups `(x|(y)))` and
+  `x|(y))`. After a pattern that began with `(`, zsh reads on past its `)` in forms such as `(x)y)`,
+  `(x) |y)` and `(x) )`, so that `)` must be followed, with line joins removed, by a newline, `;` or
+  the end, or by blanks and then one of those, a comment or a command word. Anything else, a
+  redirection included, is unreadable (CC-1609).
+
+A case at the top level, outside any such span, is read as before: there a pattern's `)` ends nothing.
+These rules hold for a case inside backticks, `$(( ))` and `$[ ]`, and in `select`, `repeat` and zsh's
+short `for`, `foreach`, `while` and `until` bodies (CC-1610).
+
+Inside such a span, an argument-position `(` group that is not plain makes the line unreadable
+(CC-1610). That covers a group with no close on its line, one holding any unquoted `#`, or one holding a
+quote, escape, blank, `$`, backtick or operator. zsh parses the group or short loop's list itself. It
+reads past a line (`for v (a` and a newline, then `)`), past a comment (`(a;# )`), and past a nested
+case pattern's `)` (`(a $(case x in x) …;; esac) b)`). So the `)` the splitter would take for the
+span's end may be the group's. Plain groups such as `*(.N)` are still read. One-line lists such as
+`for v (a b)` are refused there too; that is an accepted cost.
 
 A brace expansion after any git subcommand is read like such a glob group (CC-1427, CC-1434), since
 the guard denies options of `fetch`, `pull`, `difftool` and `init` as well as `push`, as in
@@ -451,6 +546,24 @@ option name, before any `=`. A brace after a long option's `=` only copies the o
 `git log --grep={fix,feat}` and `git diff --color={always,never}` stay allowed, while
 `git fetch --{upload-pack=x,y}` is denied. A short option word with a brace, such as
 `git log -S{foo}`, is denied.
+
+A glob may match a file named `--no-verify`, so the guard does not read `?` or `*` as written in a
+`git push` argument either (TP-4235). An unquoted glob or brace word before a literal `--` that may
+match `--no-verify` or its abbreviations is denied, whatever the directory holds: `--no-verif?`,
+`--no-verif*`, `--*-verify`, `-*` and a bare `*`. A command word tied to git whose brace or zsh
+group may expand to `push` or `--no-verify`, as in `{git,push,--no-verify}`, is denied too. Both
+hold at the top level, under `sh -c` and in the scripts git hands a shell, such as
+`git rebase -x 'git push --no-verif*'`. A quoted glob, as in `"--no-verif?"`, and a glob that cannot
+match the whole flag, such as `feat/*`, `main:rel-*` or `--no-verif"y"?`, stay allowed. git reads a
+`--` after `-o`, `--push-option`, `--repo`, `--receive-pack` or `--exec` as that option's value and
+keeps reading options, so that `--` ends nothing: `git push -o -- --no-verif?` and
+`git push -o -- --no-verify` are denied. A word the guard cannot read, or a glob that may form such
+an option (`-?`), is read as taking the next word too, while `git push -o x -- --no-verif?` stays allowed.
+zsh's `EXTENDED_GLOB` operators count as glob marks in these words too, since the same line may run
+`setopt extendedglob` or `zsh -o extendedglob -c`: `--no-veri#fy` and `--no-verif~x` are denied, and
+so is `^x`, which matches every file but `x`. The splitter cannot tell a quoted `#`, `^` or `~` from
+an unquoted one, so either counts; a word they cannot turn into the flag, such as `fix#12`,
+`main~1` or `HEAD^:main`, stays allowed.
 
 Two inputs deny before any of this reading (CC-1427): a raw NUL anywhere in the line, which the
 splitter uses as its own mark while zsh ends the word there, so `--no-veri<NUL>x` runs as
@@ -551,6 +664,14 @@ pytest && git status`, `source x; $PAGER README; git log`, and `[ -n "$T" ] && g
 names `git` elsewhere does not matter: it says nothing about what the expansion holds, and denying
 on it blocked routine lines.
 
+Such an untied word still has its subcommand looked up where the guard can look: the directory
+the line is known to be in, or else the hook's own, with the hook's env (CC-1315). An alias found
+there is checked like any other, so `env -C /x $X p`, `sudo $X p`, `cd "$D" && $X p` and
+`GIT_DIR=$G $X p` deny what `$X p` denies. A git option value the guard cannot read, as in
+`$X -C "$D" p`, `$X --git-dir=$G p` or `$X -c "$C" p`, is itself a hidden word, so the hidden-suffix
+scan checks it as a command word and these deny too. This is a best guess: an alias that only the unknown
+directory's repo config defines, or that only root's config defines under `sudo`, stays unseen.
+
 The accepted gap is a command word set where the guard cannot see, such as a variable that a
 sourced file or the Bash tool's shell set, after a `source`, `pushd` or `cd` the guard cannot
 follow: `source ./env.sh; $x pnv` runs an alias unchecked when `env.sh` sets `x=git`. Denying it
@@ -559,6 +680,20 @@ them apart, and a sourced file can run `git push --no-verify` itself anyway. A w
 would not take as an alias name, one that starts with anything but a letter or holds anything
 but letters, digits and `-`, is never looked up. `echo pnv | xargs git` is denied: the
 subcommand comes from stdin, so the guard reads it as a word it cannot resolve (below).
+
+The guard reads every expanded command word as a shell (CC-1411, CC-1428): its `-c` string and
+the text it is fed are checked as a script, and a feed it cannot read denies on a line that may
+reach git or gh. The word may be any shell, so its options are read as an unknown shell's and
+every word may be its script: zsh, for one, takes `-O` as a plain flag where bash takes an
+operand. So `b=bash; $b -c '<push>'`, `X=bash; nice $X -c -- '<push>'`, `b=zsh; $b -c -O '<push>'
+x`, `${SHELL:-bash} -c '<push>'`, `b=bash; $b$@ -c '<push>'` and `echo '<push>' | $(echo bash)`
+deny, and so does `$X '<push>'`, since `$X` may be `eval`. `X=bash; $X -c 'echo hi'` and
+`x=git; $x status` stay allowed. Nothing in the word's text exempts it; only where the word came
+from does. The words xargs places for its input are left to the xargs rules, the name of a
+`name()` definition defines and runs nothing, and the path a `<(…)` leaves runs nothing, so
+`diff <(git show a) <(git show b)` stays allowed. Each is a field the parser or the xargs reader
+sets, so a missing one can only deny more. One false deny is accepted: `git diff | $PAGER` denies, since `$PAGER`
+may be a shell fed by the pipe, and quoting it does not help. Write the pager out instead.
 
 A config file that the command itself includes with `-c` or `--config-env` on `include.path` or
 `includeIf.<cond>.path` is read the same way (TP-602). The guard runs `git <its options> config
@@ -616,6 +751,9 @@ backslash escapes, and it splits on more blanks than space and tab. So a split v
 backslash or any whitespace other than space and tab is denied, as is one with an expansion. The
 guard finds `-S` alone, as `--split-string` or `--split-string=`, and at the end of a short-option
 cluster such as `-vS` (any `-[a-zA-Z]*S`), where the rest of the word or the next word is the value.
+env splits only on blanks and quotes, so a `;`, `&`, `|`, `<`, `>`, `(` or `)` in the value is part
+of a word, not a command break: `env -S 'find . -exec true ; -exec git push --no-verify ;'` is read
+as one find with two clauses, and its second clause denies (CC-1307).
 
 The PR pre-check runs egress-scan's rules on each line of the title, the body, a `--body-file`
 or a heredoc passed as `--body-file -`. `gh pr merge` is checked like `create`: its `--subject`,
@@ -705,6 +843,53 @@ It reads the list from the passwd home's `~/.config/titan-egress/private-terms`,
 hook. It does not read `HOME`, `XDG_CONFIG_HOME` or `TITAN_EGRESS_TERMS`. No variable or flag turns
 the scan off. With the hook in place, a post is scanned twice.
 
+### The gh shim refuses writes not from gh-write (CC-1644)
+
+The `gh` shim on a spawned agent's PATH runs a command only when it is a known read, or carries
+the ticket gh-write mints after its scan passes. Anything else exits 1 with stderr
+`gh-shim: refused (write)` and a pointer to `agent-chat gh-write -- <args>`, and never starts the
+real gh. The shim reads gh's argv after the shell expanded it, so a hidden head (`f() { "$@"; }; f gh …`,
+`set -- gh …; "$@"`, `b=gh; $b …`) is refused like a plain write.
+
+The known reads, each matched at an exact position with no flag before it:
+
+- one of gh's own groups followed by `view`, `list`, `status`, `checks`, `diff` or `watch`;
+- `search …`, `auth status`, `auth token`, `auth git-credential` (git's credential helper);
+- `run download`, `release download`;
+- `gh api` that the guard's strict GET classifier accepts: one REST endpoint, no URL, no `graphql`,
+  only `--paginate`, `--slurp`, `--silent`, `-i`, `--verbose`, `--jq`, `--template`, `-H`,
+  `--hostname`, `--cache` and `--preview`, so no method, field or input flag;
+- `version`, `--version`, `help …`, and a `--help` or `-h` as the last of at most three words.
+
+Everything else needs a ticket, including `gh -R o/r pr view`, `gh pr ls`, `gh api -X GET … -f …`
+and `gh api graphql` reads. Send those through gh-write, which scans `-f`/`-F` fields:
+`agent-chat gh-write -- api graphql -f query=…`.
+
+The ticket is an HMAC, keyed by a per-launch key that run-agent writes under the protected hooks
+root, over the agent id, a 60 s expiry, a nonce and the exact argv gh-write hands gh. That argv names
+gh-write's 0600 copy paths, so a ticket cannot carry other text or another command. The shim script
+bakes the key root on its exec line, so `AGENT_CHAT_GH_KEY_ROOT` set in the environment is ignored.
+The shim takes the ticket out of the environment before the real gh starts, so neither gh nor what
+it runs sees it. `AGENT_CHAT_GH_SHIM_OFF=1` turns off the REST answers, never this check. A refusal
+appends one line to `leak-guard.log` naming the group and verb, or the api method and route
+template, then `caller=<AGENT_CHAT_NAME>` and, where `/proc` has it, `parent=` and the basenames
+of the calling process's first two argv words; free-text words log as `?`. With its build gone,
+the shim script runs a smaller read list as a POSIX `case` and refuses every `gh api` call and
+every write.
+
+**Staged rollout.** The gate enforces: `GATE_MODE` in `src/gh-shim/write-gate.ts` is
+`'enforce'`, so it refuses as described above. It shipped in `'log'` mode first, where a call it
+would refuse still ran and the line read `gh-shim: would-refuse (write)`; a 48-hour census of those
+lines named the callers that had to move to gh-write before the switch. The mode is a source
+constant and no environment variable or file changes it. The build-gone fallback refuses in both
+modes.
+
+Limit: the key is readable by the agent's uid. An agent that reads it by a spelling the
+`protectedPaths` substring check misses, or that imports agent-chat's own mint function under
+`node -e`, can forge a ticket. This closes writes that skip the scan; it does not stop an agent set
+on forging one. gh run by absolute path, or after a PATH reset, skips the shim; that residual is
+the `ghByPath` rule's.
+
 ### A command git runs for its subcommand (TP-634)
 
 Some git subcommands run a command line they are given. The guard checks that command like a
@@ -722,14 +907,40 @@ It reads the command from:
   `archive`, and `--to-cmd`, `--cc-cmd`, `--header-cmd` and `--sendmail-cmd` on `send-email`.
 
 A git alias that expands to one of these is checked the same way. The command runs in another
-directory, and for `submodule foreach` in each submodule with variables git sets, so the guard
-trusts neither the directory nor any variable inside it. git passes its `-c` and `--config-env`
+directory, and for `submodule foreach` in each submodule with variables git sets. Any `$`
+expansion or backquote in the command is a deny, `$sha1` and the other variables foreach sets
+included: their values come from `.gitmodules`, commit data or the script itself, which the guard
+cannot see. git passes its `-c` and `--config-env`
 options on to every git the command runs, and the command may write an include file before git
 reads it. So an `include.path` or `includeIf.<cond>.path` on the outer git is a deny, whatever the
 file holds, and so is a `-c` or `--config-env` word the guard cannot read. A command word the guard
 cannot read, such as `-x "$(cat s)"`, is a deny for a literal `git` or an expansion tied to git.
 `git rebase -i`, `git submodule update` and `git bisect start`, `good` and `bad` run no command and
 are not affected.
+
+In a shell git starts (`submodule foreach`, `rebase -x`, `bisect run`, `!` aliases, pagers and
+editors), git puts its exec-path first on PATH. The launcher points that exec-path at a mirror of
+git-core whose `git` and dashed builtins are the push shim. So any `git` such a shell finds by name
+is the shim, whatever script, alias, startup file, argv0 or arithmetic expansion led to it. The
+shim restores GIT_EXEC_PATH on every run and refuses `--exec-path=<dir>`. The guard's static rules
+for that shell are main's: `$` or backquote text, startup variables, and a visible
+`push --no-verify`. Not closed, the same as at top level: a git run by path (`/usr/bin/git`,
+`hash -p /usr/bin/git p`, `exec -a git-push /usr/bin/git`) or after a PATH reset. Closing that
+needs enforcement that `--no-verify` cannot skip.
+
+The mirror (TP-4249) is `<home>/git-bin/core`, a link to a `core-<key>` dir beside the shim. At
+each spawn the shim writer reads the real `git --exec-path` and `--list-cmds=builtins` with
+GIT_EXEC_PATH unset, so a nested launch never mirrors a mirror. In the mirror, `git` and
+`git-<name>` for every builtin link to the shim, and every other entry, such as `git-sh-setup`,
+`git-remote-https` and `mergetools`, links to the real one. The key covers `git --version`, the
+core path, the builtin list and the core listing, so an upgrade gets a new dir on the next spawn.
+The shim maps a `git-<name>` it is run as to `git <name>`. Its own exec-path, for the
+`git-<word>` lookup, stays the real core. A git a shim-run git starts for itself
+(`pack-objects`, `upload-pack`, `receive-pack`) also passes through the shim, which costs about
+3 ms a call on Linux. A launch with no mirror, because git or its core could not be read, sets no
+GIT_EXEC_PATH. Linux only so far: on macOS (Apple's xcrun `git`, Homebrew's `libexec`) the
+mirror is UNVERIFIED. `src/__tests__/leak-git-mirror.test.ts` runs each row against real git, once
+with no shim, where it lands a ref, and once through the mirror, where it is refused.
 
 Config values that name a program are read in their own section below (TP-636). git's own hooks,
 and an option whose name is an expansion, as in `git rebase "$OPT" "<cmd>"` with `OPT` set on the
@@ -767,7 +978,9 @@ and `git -c core.pager="git push --no-verify" log` and
 so an `include.path` on the same git is a deny, as it is for a command git runs for its
 subcommand. A safe value stays allowed: `less`, `cat`, `"less -R"`, `vim`, `store`,
 `"ssh -i key"`, `true`, an empty value, and a plain word such as `main` or `false` for a key that
-does not run it.
+does not run it. git runs the value through a shell, so the TP-634 rule applies: any `$` expansion
+or backquote in it is a deny, as in `X=--no-verify git -c core.pager='git push $X' log`. An `ext::`
+payload is not a shell string (git-remote-ext splits it itself), so a `$` there stays literal.
 
 A value the guard cannot read for a key not on the inert list is a deny on every git subcommand, since any
 of them may start a pager or an editor: `-c core.pager="$P"`, `-c core.editor=$(cat e)`, and every
@@ -777,6 +990,17 @@ backtick substitution or a glob or brace word, may name one of these keys, so it
 git subcommand too, not only before one that runs a hook. So `git -c "$(cat k)" -c "$(cat k2)" log`
 is denied: the two files may set `core.pager` to a push and `core.hooksPath` for it. This replaces
 the TP-630 allowance for `git -c "$X" log`.
+
+A `git config` write to one of these keys persists the value for a later git, whose config the
+guard does not read, so the write is checked the same way (TP-4240). The written value is checked
+like a `-c` value: `git config core.pager '$X'`, ``git config core.editor '`x`'`` and
+`git config alias.p '!$X'` deny for the expansion, and a value the guard cannot read, as in
+`git config core.sshCommand "$S"`, denies as `configProgramWrite`. A section rename can turn a
+key the write check skipped into one git runs, so a rename out of an inert section, or out of one
+holding an inert key, into any section not inert as a whole denies too: `git config rename-section
+user core`, `rename-section credential alias` (`credential.username` becomes `alias.username`) and
+`rename-section merge pager` (`merge.log` becomes `pager.log`). `git config user.name "$N"`,
+`git config core.pager less` and `git config alias.st 'status -s'` stay allowed.
 
 An `ext::` transport runs a shell command, enabled by `protocol.ext.allow` or
 `protocol.allow=always`. A `-c`, `--config-env` or clone config word that sets either to anything
@@ -812,7 +1036,7 @@ denies, since that lifts the list agent-chat pins. `GIT_ALLOW_PROTOCOL=https:ssh
 allowed. A literal list naming `ext` denies wherever it appears, on a script, make or npm line too
 (`GIT_ALLOW_PROTOCOL=ext make`, CC-1137 d), since nothing legitimate lists it. An unset, an unread
 value or a built name (`export $N=ext; make`) on a line that cannot reach git stays allowed and is
-left to the CC-1095 pin, which re-pins the list for every git the shim runs;
+left to the CC-1095 pin, which pins `ext` off for every git the shim runs;
 `leak-git-shim-protocol.test.ts` shows a script's and a make rule's git refusing `ext::` under each.
 A `git config` write, legacy or `git config set`, of `protocol.allow` or
 `protocol.ext.allow` to anything but `never` denies; `--get`, `get`, `--unset` and a bare key read
@@ -827,7 +1051,7 @@ into place, so a rename whose target is under `protocol` denies as a protocol wr
 target is under `remote`, `url` or `submodule`, or that the guard cannot read, denies as a URL
 write. `git remote` with a verb the guard cannot read (`git remote "$V" x "$U"`) denies, and
 `git submodule add` or `set-url` and `submodule.<name>.url` writes follow the remote rules. A
-direct edit of `.git/config` or `.gitmodules` is not read here; the `GIT_ALLOW_PROTOCOL` pin
+direct edit of `.git/config` or `.gitmodules` is not read here; the shim's `ext` pin
 (CC-1095) is the backstop.
 
 git's parse-options accepts any unique prefix of a long option (`--ren` for `--rename-section`,
@@ -863,10 +1087,61 @@ command head along the wrapper chain, and fails closed on any expansion there (T
 `env G$X=ext`, `env -- $A`), a `-u` or `-S` value or an option the guard cannot read; any operand
 of `read`, `getopts`, `mapfile`, `readarray` and `unset` that holds an expansion; the `printf -v`
 name, or an expanded operand before its format; and a name in the `declare`, `typeset`, `export`,
-`local` and `readonly` family. Such a name may be any program var or `GIT_ALLOW_PROTOCOL`, so on a
-line that may reach git it denies as `programEnv`, after the line's other checks so a more
-specific reason wins. Words that `xargs` adds are read as unreadable (CC-1117, above); words
-that `find -exec` adds are not read here.
+`local` and `readonly` family. `declare`, `typeset` and `local` pass only the attribute letters
+`aAfFgilprtux`, so any `-n` (alone or in a cluster such as `-gn`) or other option fails closed,
+since a nameref may point at any variable; so does any `${!X=}` or `${!X:=}`, which assigns the
+variable `X` names (TP-2499). These rules also read a command's redirect targets, here-strings
+and unquoted heredoc bodies on any descriptor, where a program var's `${NAME:=x}` denies too. The
+lexer drops none of that text: it keeps a redirect-only command that holds any, whose assignments
+bash keeps, as a `)` command wherever it stands, at the end of the line and before a heredoc body
+included. That `)` command keeps its own write targets too: zsh runs a redirect-only command as
+NULLCMD, which is `cat`, so `< f >> x` writes `x` where it stands and never through the command
+after it (TP-4250). Such a name may be any program var or
+`GIT_ALLOW_PROTOCOL`, so on a line that may reach git it denies as `programEnv`, after the line's
+other checks so a more specific reason wins. Two rules carry this into the scripts a line runs:
+
+1. A hidden name in any script the line runs counts when the outer line may reach git. That
+   covers `eval`, `trap` and `mapfile -C` below, the text fed to `source /dev/stdin` or `.`, a
+   `sh -c` string, parallel's script, git's `-x` and alias scripts. A child shell cannot pass a
+   variable back, so `bash -c 'declare -n R=$A; R=x'; git fetch o` is a deny the guard accepts.
+2. The scripts a builtin hands the current shell are read as the shells read them, and checked
+   as nested scripts. Each is the whole text the shell evaluates, with the words the shell adds
+   read as unread words, so no caller sees a callback without them. One the guard cannot read denies as `hiddenScript`: for `eval` on a line
+   that names git or gh, for `trap` and `mapfile` on a line that may reach git or gh.
+
+A `{NAME}>file` redirect writes the descriptor it opens to `NAME`, and zsh does so before an
+external command starts, so `gh {GH_PAGER}>/dev/null pr view 1` runs a pager named by a number.
+An unquoted `{NAME}` word after the command word and before a redirect operator leaves the
+argument list, as the `3` of `3>` does, and becomes a prefix assignment `NAME=$$` with a value the
+guard cannot read. Every rule that reads assignment words then sees the write, with no rule of its
+own (CC-1630). Three spellings the shells read differently make the line unreadable: a `{NAME}`
+word in command position, which zsh runs as a brace group, a `{NAME[sub]}` word, which bash
+assigns and zsh globs, and `{NAME}&>`, where bash keeps the word as an argument. A
+program var denies as `programEnv`, a search path as `searchPathEnv`, a shell startup variable as
+`shellStartupEnv`, a `GIT_CONFIG_*` name as `gitConfigEnv`, and gh's `HOME`, `XDG_CONFIG_HOME` or
+`GH_CONFIG_DIR` as `ghConfigHome`.
+`GIT_DIR` is no program var, so `exec {GIT_DIR}>/dev/null; git status` is allowed, as
+`GIT_DIR=x; git status` is.
+
+A double-quoted trap action that expands nothing, such as `trap "rm -f tmp" EXIT`, is read as
+written and allowed. One that expands a variable (`trap "rm -f $tmp" EXIT`) stays a `hiddenScript`
+deny on a line that may reach git. The shell splices the value into the action when the trap is
+set, so the value becomes script text, and the guard does not know the value the command will see.
+Single quotes (`trap 'rm -f "$tmp"' EXIT`) keep the expansion inside the script the guard reads.
+
+| builtin                | script                                                                                                             | not a script                                         | unreadable                               |
+| ---------------------- | ------------------------------------------------------------------------------------------------------------------ | ---------------------------------------------------- | ---------------------------------------- |
+| `eval`                 | its operands joined, past one `--` (zsh's `-` too)                                                                 |                                                      | an option or expansion as the first word |
+| `trap`                 | its action, the first operand past one `--`                                                                        | `-p`, `-l`, zsh's `-P`; an action `-`; a lone signal | an expanded action or another option     |
+| `mapfile`, `readarray` | the `-C` callback followed by the index and line bash adds, read as unread words; bash runs it every quantum lines | no `-C`                                              | an expanded `-C` value                   |
+
+Not read by these rules, each a follow-up: assignments in arithmetic, `let`, `(( ))` and
+`declare -i` (TP-2507); zsh `print -v`, `set -A` and `vared` (TP-4224); `PS4` and `${x@P}`
+prompt expansion under `set -x` (TP-4227); zsh's `-` precommand modifier as a wrapper (TP-4225);
+ksh's `nameref` alias and zsh's `typeset -U` (TP-4226); a command word that is only an expansion
+counting as git (TP-4231; the `declare -n` and `${!A:=}` rows are TP-4234); and the contents of a file that `source` or `.` reads,
+unread by design. Words that `xargs` adds are read as unreadable (CC-1117, above); words that
+`find -exec` adds are not read here.
 The guard skips
 git's own value-taking options before the subcommand from one list, which includes
 `--attr-source` and `--shallow-file`, so their value is never read as the subcommand.
@@ -888,7 +1163,13 @@ cover. On a line that runs git anywhere,
 each word is read for these names. A plain literal `NAME=value` to a name in the first list has
 its value checked as a top-level Bash line, but only where the shell reads the word as an assignment
 exactly once: a prefix assignment, an assignment right after a literal `env`, or an argument of
-`export`, `declare`, `typeset`, `local` or `readonly` written as the command word itself. Any other
+`export`, `declare`, `typeset`, `local` or `readonly` written as the command word itself. git runs
+that value through a shell, so by the TP-634 rule any `$` expansion or backquote in it denies:
+`X=--no-verify GIT_PAGER='git push $X' git log`. Accepted false denies follow from this rule:
+`GIT_PAGER='less -R $L' git log`, like `git rebase -x 'npm test -- $T' main` and
+`git submodule foreach 'git checkout $sha1'`. Letting the outer shell expand the value does not
+help, since the guard cannot read that value either; write it out literally
+(`GIT_PAGER='less -R -S'`). Any other
 use of any of these names denies with its own reason: the shell has too many ways to assign one to
 list them all, among them `NAME+=…`, a zsh subscript such as `GIT_PAGER[1,-1]=…`, a brace-expanded
 name (`export {GIT_EDITOR,Y}=…`), `read NAME`, `printf -v NAME`, `for NAME in`, a nameref, a bare
@@ -922,6 +1203,31 @@ as an assignment once, so `GIT_EDITOR='git push' ls`, which runs no git, stays a
 name uses and the git scan also read the command the guard's own unwrap says runs: its
 assignments and words, including those `env -S` splits out of one word, behind any wrapper. So
 `env -S "GIT_PAGER=less git log"` and `nice env -S "GIT_EDITOR=x git commit"` deny.
+
+A variable whose name the shell builds (`read $A`, `export $A=`, `printf -v "$A"`, `declare -n R=$A`
+then `R=`, `${!A:=…}`, `unset $A`, `mapfile "$A"`, `getopts … "$A"`) denies as `programEnv` wherever
+the guard parses it: the outer line, and eval, trap, `mapfile -C`, `sh -c` and fed-script text. It
+denies whether or not the line shows git, because the name may be any variable (a git program env, BASH_ENV,
+LD_PRELOAD) and its own operand may run code through an array subscript. No command is proven inert
+after it (TP-4231).
+
+Unchanged, and not findings against this rule:
+
+- eval or source of text the guard cannot read, with no visible hidden name (`eval "$A=ext"; $G …`,
+  `eval "$(cat f)"`, `. /dev/stdin <<< "$S"`). This is redesign-1 follow-up 1.
+- SEARCH_UNREAD (`PATH=$X make`, `hash -p "$X" make`).
+- Arithmetic or a subscript reading an env value with no hidden name on the line (`test -v "$C"`,
+  `echo $((x))`). This is CC-1249's `arithSubscriptNames`.
+- Files and programs run by path.
+- Lines that show git, where main's rules are unchanged.
+
+Accepted over-denies. Each needs a name the shell builds, on the same call:
+
+- `export $A=ext; echo hi` and any other command after one
+- the #1187 pins `declare -n R=$A; R=x; ls` and `trap 'declare -n R=$A; R=x' DEBUG; ls`
+- `env -C /x $X q` and `status`
+- `bash -c 'read $A'; $G x`
+- a lone `read $A <<< ext`
 
 `GIT_CONFIG_PARAMETERS`, and `GIT_CONFIG_COUNT` with `GIT_CONFIG_KEY_<n>` and
 `GIT_CONFIG_VALUE_<n>`, set inline before git can set the same config keys. They need no rule of
@@ -978,6 +1284,38 @@ variable stay allowed. Known false deny: a bare `ENV` word on a line that reache
 `echo ENV; git status`, denies the way `LESS` does. The agents' pre-push hook runs under
 `/bin/sh -p`, which ignores `BASH_ENV` and `ENV`; the rule is about a chained repo hook and about a
 `bash -c` or `zsh -c` that would hide git or gh from the guard.
+
+**Command lookup (CC-1236).** Every piece of shell state that picks which file `git` runs is one
+table, `COMMAND_LOOKUP` in `trust-inputs.ts`, and the tests loop over it, so a new entry gets deny
+rows without listing them. `PATH` picks which `git` and which helpers run; every `LD_*` and `DYLD_*`
+name, matched as a family, and `GCONV_PATH` pick the code the loader puts into git. A
+literal value names files the way any command line does, so it keeps its verdict:
+`PATH=/usr/bin:/bin git push`, `PATH+=:/opt/bin git push`, `PATH=~/bin:$PATH git push` and
+`export PATH=$HOME/bin:$PATH` stay allowed, as the value expands only the variable's own value,
+`$HOME` or a bare `~`. `$HOME` and `~` count only while no line around them names `HOME` other than
+by a plain read, so `HOME=$X PATH=$HOME/bin git push` and `read HOME; LD_PRELOAD=~/l.so git push`
+deny. Any other tilde prefix (`~+`, `~-`, `~1`, `~user`) is unread, since it is the current, previous
+or a stacked directory. Any other use on a line that may reach git denies with the `searchPathEnv`
+reason: a value with any other expansion (`LD_PRELOAD="$X" git push`, `PATH=$(mktemp -d) git push`,
+`PATH=$PWD/bin:$PATH git status`), `read PATH`, `: ${PATH:=/x}`, and an `env -S` or `xargs` word.
+The deny ranks after the per-command checks, so `PATH="$X" git push --no-verify` keeps the
+`noVerify` reason. Known false denies: a bare `PATH` word on a line that reaches git
+(`echo PATH; git status`, `sudo --preserve-env=PATH git status`), the way `ENV` does, and a literal
+`HOME` write before a `$HOME` or `~` entry (`HOME=/h LD_PRELOAD=$HOME/l.so git push`). Known gap: a
+relative literal entry after a `cd` the guard cannot read (`cd "$X"; PATH=.:$PATH git push`)
+resolves against that directory and stays allowed.
+
+The rest of the table denies any write on a line that may reach git, whatever its value: zsh's
+`path`, tied to `PATH`; the command hash tables `commands` (zsh) and `BASH_CMDS` (bash); and the
+function and alias tables `functions`, `aliases` (zsh) and `BASH_ALIASES` (bash), since a function
+or alias named git runs before any file. That covers `path=($X $path)`, `commands[git]=$X`,
+`BASH_CMDS[git]=/bin/echo`, `typeset path=(...)`, `read -A path`, `for path in ...` and
+`${path:=...}`. A lowercase name is zsh's and a common word, so it counts only where a word names
+it as a variable: `src/path.ts` and `git log -- path` do not count, and a bare operand does
+(`cd path && git status` and `cd functions && git status` are known false denies). The builtins that
+write the hash table, `COMMAND_LOOKUP_BUILTINS` (`hash -p <file> git` in bash, `hash git=<file>` in
+zsh), deny when given any word the guard cannot read; a literal `hash -p /usr/bin/git git` names a
+file as a literal `PATH` does and stays allowed. Known gap: the `alias` builtin itself.
 
 **git options and config writes.** `safe.directory` makes git trust the config and hooks of a
 repository another user owns, and git reads it only from protected config: system, global and the
@@ -1110,6 +1448,150 @@ option; one before `--` is gh's (the repository, a directory, or a flag gh rejec
 `--` itself, so every word after it is checked as a git flag, and a later unresolved word that
 may sit past that `--` denies. With a `repo` or `gist` subcommand the guard cannot resolve
 (`gh repo "$S" ...`), the words are read as `clone`'s.
+
+### Files a later shell sources are owner-only (TP-4232)
+
+`gh auth setup-git`, `login` and `refresh` write the gh path they find from `GH_PATH` or `PATH`
+into git config as the credential helper. A file a later shell sources can set that path, or the
+gh config, in a shell the guard never reads, and whether a `NAME=value` line there is inert
+depends on who reads `NAME` later (`BASH_ENV`, `PROMPT_COMMAND`, `GIT_SSH_COMMAND` and so on). So
+the guard never judges what is written; it keeps the Edit tools off these files
+(`src/leak-guard/env-files.ts`).
+
+This PR denies the Edit, Write, MultiEdit and NotebookEdit tools on a file a later shell sources:
+the shell startup files, `CLAUDE_ENV_FILE`, Claude Code's `session-env` and `shell-snapshots`, and
+the hook's `BASH_ENV`/`ENV` values when they are absolute paths. The target is matched by its
+resolved real path. It also adds the `changesGhHome` mention rule and the renamed-gh rule. It does
+**not** judge Bash lines that write these files: whether a line writes a file is not decidable from
+its text (naming through variables, globs, symlinks or `cd`; write operators and programs the parser
+doesn't model). The runtime integrity check in TP-4256 enforces that. A Bash-line bypass of a
+sourced file is a finding against TP-4256, not a FIX_FIRST here. Neither covers files sourced in turn
+(TP-4251).
+
+The target counts both as given and by its real path: the real path of its nearest existing parent
+plus the rest, following a dangling symlink, so a symlink to `~/.zshenv` or to an absent
+`~/.zlogin` denies, and so does a `~/.zshenv` that is itself a symlink into a dotfiles checkout. A
+hook value is compared exactly, so `ENV=dev` leaves `src/dev/x.ts` alone. The file a dotfiles
+symlink points at, edited under its own name, is TP-4256's. The renamed-gh rule leaves a `HOME=`
+prefix in front of a renamed gh copy, and hash/`commands[]` rebinding (TP-2706).
+
+### Agent hook settings (TP-4256 A5)
+
+An agent's hooks depend on the launch files in `<agents dir>/<id>/`: `settings.json`, `mcp.json`,
+`plan.json` and `relaunch`. Rewriting any of them can start the agent, or its next launch, without
+the guard.
+
+**Boundary.**
+
+- Pretool on the Edit route is a convenience. It refuses every Edit, Write, MultiEdit and
+  NotebookEdit call whose target lies under the agents dir, by one rule: the native real path of the
+  target (for a file not made yet, the native real path of its nearest existing parent plus the
+  rest; case-folded on darwin and win32) starts with the real agents dir plus a separator. There is
+  no list of file names, and coordinators are refused too.
+- A Bash write is never refused up front: the guard does not match command text against path
+  spellings (CC-1643).
+- The guarantee is the broker's watch (`src/broker/settings-watch.ts`) over every launch file the
+  ledger admitted (see "The launch ledger" below). It keeps the sha256 of each file a launch wrote,
+  re-hashes them on every `integrity_check`, every relaunch ask and a 60 s timer, and the first
+  changed, deleted or unreadable file quarantines the agent and files one owner notice. It
+  detects; it does not restore or stop a running agent. What it prevents is the agent's next tool
+  call, and every later launch of the agent or of anything descended from it.
+- The watch reads only bounded regular files: it lstats first, and anything but the same regular
+  file (same dev and inode), such as a FIFO, a device, a symlink or a replacement file, latches
+  `state` without being opened. The read is non-blocking and no-follow, and it stops at the
+  baseline size plus 4 KiB.
+
+**What the watch cannot catch.**
+
+- A file edited and restored between two sweeps (the A3 follow-up: mtime, ctime and inode, or
+  `fs.watch`).
+- Anything within its latency of up to 60 s. A hookless agent sends no `integrity_check`; what
+  stops it is `run-agent`, which refuses to relaunch it. Whether Claude Code re-reads a
+  `--settings` file mid-session is UNVERIFIED.
+- A change made while the broker is down, or after a restart and before the agent is admitted
+  again: the ledger and the watch are memory only.
+- Files outside the agents dir that decide whether the hook runs: the agent-chat `dist/` or plugin
+  install the hook command points at, the node binary, and carried user settings. Those need their
+  own task.
+
+The Edit-route rule also leaves two known gaps. A hard link outside the agents dir to a launch file
+has a real path outside it; making it needs Bash, and the watch sees the change. And the case-fold applies only on darwin and win32, so a case-insensitive Linux mount (ext4 casefold,
+vfat) holding the agents dir is not folded for a leaf not made yet.
+
+**Reviewer scope.** In scope: whether the one prefix rule refuses every Edit-family write whose
+canonical real path is under the canonical agents dir (symlinks, a missing leaf, case on a
+case-insensitive volume), and whether the watch latches on any byte or state change of any
+registered file and fails closed on an unknown nonce, an unreadable file or a missing baseline.
+Out of scope: Bash-route prevention (CC-1643), edit-then-restore (A3 follow-up), persistence
+across restarts (owner), and hook binary or `dist/` integrity (a new task). A finding that is
+another spelling of a path under the agents dir is a defect in the rule's canonicalisation: fix it
+there, and add no new rule or name.
+
+### The launch ledger (TP-4256 A3)
+
+Option R1 of TP-4232: each broker polices the launches it wrote, and nothing else. A launch's
+settings carry `leak-guard pretool --integrity <nonce>` and `posttool --integrity <nonce>`. Both hook
+verbs read the startup files and the session's snapshot, `session-env` and `CLAUDE_ENV_FILE`, then
+ask the broker that minted the nonce. Every failure denies: an unreachable broker, a past deadline, a
+worker crash and an unknown nonce. Posttool reports a change as `decision: block`, so the model sees
+it on the call that made it.
+
+**One choke point** (`src/broker/integrity-ledger.ts`):
+
+- `admit` is the only way to get a nonce. It sweeps the agent's old launch files, enrols the agent
+  under its parent, clears only on `humanProof`, mints the nonce, lets the launcher write the files
+  with it, and replaces the agent's watched files. `writeLaunchFiles` needs either an admission or
+  the `OFF_BROKER` constant, so a new launch site that skips the ledger does not compile.
+- A quarantine belongs to the agent, never to a nonce. A resume, mode switch, wake or relaunch
+  gets a fresh nonce for the same agent, so it stays quarantined. A child or a teleport successor
+  has its parent recorded, written once.
+- `verdict` is the only read. It walks from the agent through each parent up to the human root,
+  and denies if any of them is quarantined after the asking agent was last cleared. An agent the
+  ledger does not know, or a chain that does not reach the human, denies with `no baseline`. A child
+  spawned before its parent latched is denied too, because the walk happens at verdict time.
+- Only the human's own `agent-chat agent resume` clears a quarantine. A wake, a seat, an agent's
+  request, a mode switch and a teleport never do.
+- `run-agent` asks the same `verdict` before it reads `plan.json`, after a sweep, so a `plan.json`
+  rewritten without `--settings` is refused before it can start a hookless agent. A broker it cannot
+  reach, or an agent the ledger does not know, refuses with exit 77.
+
+**Boundaries.**
+
+- **Off-broker launches.** `remote-launch.ts`, `host-launcher.ts` and `caller-teleport.ts` write
+  files for another host's broker, so they pass `OFF_BROKER` and carry no `--integrity`. The local
+  broker answers their `run-agent` ask with `offBroker` only when the real path of the agent dir is
+  outside its own real agents dir. That is a path check, not a text match.
+- **Hand-started sessions.** A Claude session the human started outside agent-chat is adopted at
+  `register` and never admitted, since agent-chat wrote no launch files for it. Its children are
+  rooted at the human. Once the ledger admits it (an `agent resume` of it), its own chain counts. A
+  same-uid process that starts `claude` without agent-chat is out of scope.
+- **Unrelated agents and a shared startup file.** Agent A tampers with `~/.zshrc`, and agent X is
+  spawned before A's next check. X's baseline then holds the tampered bytes. This is not a lineage
+  path. Machine-wide, write-once baselines per real path would close it, at the cost of a wider
+  false-quarantine blast radius. That is a follow-up and an owner decision.
+- **A broker restart** forgets every principal. A running agent is re-admitted on its first
+  contact (TP-4341) through `readmit`. The supervisor checks its launch files against what a broker
+  writes. Intact files enrol it under its recorded lineage, with the nonce its hook still sends.
+  Anything else latches a quarantine. Until then, its `--integrity` calls deny with `no baseline`.
+  A quarantine latched before the restart survives it. Each latch writes a durable
+  `integrity_quarantine` notice as `agent-chat`. `readmit` latches again when such a notice for
+  the agent is newer than its last human resume, which the human's own `agent_resumed` row marks
+  with `integrity_cleared: human`. Other resumes do not clear. A change made while no broker
+  watched is lost. The re-admit checks the shape of the guard, not every byte of `settings.json`
+  and `mcp.json`, so an extra key added then passes. It cannot catch a startup file that changed
+  before the restart. An unarmed guard is a one-time migration. The first broker start with
+  `INTEGRITY_MODE` `shadow` or `enforce` writes one `integrity_wired_since` notice to the event
+  store, and later starts never move it. An unarmed launch is re-admitted, with no nonce, only while all four
+  launch files have mtime and ctime before that mark. One changed at or after it had its nonce
+  stripped, and latches `unarmed since wiring`. ctime is the half `touch -d` cannot set back. For
+  the order to follow, see the restart notes in `docs/agent-teams.md` §4.5.
+- **The rollout mode** (TP-4347) is the compile-time `INTEGRITY_MODE` in
+  `src/broker/integrity-wired.ts`, never config. `off` writes launches unarmed and admits nothing.
+  `shadow` arms launches and runs the ledger in full, but refuses nothing: each refusal `enforce`
+  would make (spawn, resume, teleport, mode switch, relaunch, hook verdict) is one
+  `integrity_would_deny` notice as `agent-chat`, at most one per agent, call site and reason per
+  broker start. A shadow latch files no owner notice, and the hook and `run-agent` allow even
+  when the broker cannot be reached. `enforce` refuses.
 
 ### Config the guard cannot read (TP-630)
 
@@ -1402,9 +1884,9 @@ so a bug in the guard cannot block every command an agent runs.
 Not covered, by design or by cost:
 
 - a script file (`bash push.sh`, `make push`, an npm script), whose commands the guard never
-  sees; its git still runs under the shim's `GIT_ALLOW_PROTOCOL` pin (CC-1095);
+  sees; its git still runs under the shim's `ext` pin (CC-1095);
 - any other program that runs the command it is given and is not in the wrapper list above:
-  `find -exec gh ...`, `parallel git ...`, `sudo gh ...`, `watch gh ...`. The guard
+  `find -exec gh ...`, `parallel git ...`, `watch gh ...`. The guard
   reads the program's name, not gh's, and checks nothing;
 - command text held in a variable and run by a shell: `C='gh pr create ...'; sh -c "$C"`. The
   guard reads a `sh -c` string as written and does not expand it. `eval "$C"` is denied only
@@ -1421,14 +1903,30 @@ Not covered, by design or by cost:
   (`'repos/o/r/issues/1/comments?body=<text>'`), and flag values other than the title, body and
   fields, such as `--head`, `--label` and `--milestone`;
 - zsh with `BRACE_CCL` set in a startup file, which expands `{owner}` into single characters;
-- a command word that zsh's `EXTENDED_GLOB` operators turn into git (`gi#t`, `^x`, `x~y`). The
+- a command word that zsh's `EXTENDED_GLOB` operators turn into git (`gi#t`, `^x`, `x~y`); a
+  `git push` argument they may turn into `--no-verify` is denied (TP-4235). The
   option is off by default, and the splitter reads `#` as a literal character, so `gi#t` resolves
   to itself. Reading `#` as a glob would make every unquoted `fix#12` argument unreadable;
-- a different `git` on `PATH`, `GIT_EXEC_PATH`, or `--exec-path`;
+- a different `git` on a literal `PATH` (an unread one denies, CC-1236), `GIT_EXEC_PATH`, or `--exec-path`;
 - pushing without git at all, for example over the GitHub API with `curl`;
+- git called under a name the text guard cannot follow (CC-1641) is covered by the shim, not the
+  text reading: a renamed sh copy, python, perl, awk or a `KSH` symlink running `g=gi; ${g}t push
+--no-verify` still reaches the shim, which refuses `--no-verify`. Pinned as F1-F9 in
+  `leak-shim-skip-rows.test.ts`;
+- git reached without passing the shim, so `--no-verify` lands (open, CC-1645). Pinned as
+  landing today in `leak-shim-skip-rows.test.ts`, describe "shim-skipping (CC-1645, flips in S3)":
+  - D1-D11: an absolute `/usr/bin/git` inside `csh`, `sh -c "$(cat s)"` or `sh -c '…'`, `env -i`,
+    a reset `PATH`, `command -p`, a `sudo` shell's secure path, the TP-4245 `eval` of `$G $P1 $P2`,
+    `/usr/lib/git-core/git-push` and `/usr/lib/git-core/git`, a copy of `/usr/bin/git`, and a
+    python subprocess given the absolute path;
+  - T1-T7: a git or gh alias or config key that runs a shell command (`~/.aliases` sourced by
+    `zsh -i`, a copied gh with a `!` alias, `p = !$X`, `diff.external`, `core.editor`), a
+    `printf -v` subscript, python and perl with a reset env or `PATH`, and zsh's `| {sh}`.
+    The planned fix is a run-time sandbox that binds the shim over every git binary (CC-1645 S2 and
+    S3); the pinned assertions flip to refused then.
 - text fed to a shell as its script (CC-1393, CC-1408), in two parts.
 
-  Covered: a shell the guard knows (`bash`, `sh`, `zsh`, `dash`, `ksh`; `SHELLS` in
+  Covered: a shell the guard knows (`bash`, `sh`, `zsh`, `dash`, `ksh`, `ash`; `SHELLS` in
   `src/leak-guard/pretool.ts`), or `source`/`.` of a stdin path, that reads its script from any
   stdin source in scope, on a line that may reach git or gh (as for command starts above). The
   guard reads the fed text as a script, or denies it (pipedScript) when it cannot read it:
@@ -1470,19 +1968,32 @@ Not covered, by design or by cost:
   A shell behind `setsid`, `flock`, `taskset`, `chrt`, `script -c` or `unshare` reads the feed
   as above (CC-1414): `echo P | setsid bash`, `echo P | flock f bash`, `echo P | script -qc bash f`.
 
-  Not covered: a shell the feed reaches indirectly. Each is still allowed, and CC-1411, CC-1412
-  and CC-1416 track them, with a CC-1408 follow-up for the shells outside the list:
-  - a shell inside a command substitution that the pipe feeds (CC-1412): `echo P | $( bash )`,
-    the backtick form, and `x=$( bash )`;
-  - a command word the guard cannot resolve (CC-1411): one filled by `read`, which bash
-    word-splits and runs (`read -r l <<< TEXT; $l`, `while read -r l; do $l; done < file`), a
-    variable such as `echo P | $b` or `echo P | ${SHELL:-bash}`, or a substitution such as
-    `echo P | $(echo bash)`;
+  A shell in a process substitution reads what the command before it writes (CC-1416):
+  `echo P > >(bash)`, `printf P > >(zsh)`, `echo P | tee >(sh) > /dev/null`, also inside a
+  `$( )`. The guard keeps no bounds for a process substitution, so on a line that holds one,
+  every command in parentheses or a substitution reads text the guard cannot read. That denies
+  harmless text too (`echo hi > >(bash)`, and a subshell `( bash )` beside a process
+  substitution), since a process substitution makes every line count as one that may reach git.
+  `diff <(git show a:f) <(git show b:f)` and a process substitution running no shell stay
+  allowed.
+
+  A shell in a command substitution reads the stdin of the command it sits in (CC-1412):
+  `echo P | $(bash)`, the backtick form, `echo P | $( (bash) )`, `echo P | $( $(bash) )` and
+  `echo P | x=$(bash)`; real bash and dash run the push, while zsh runs a pipeline's last stage
+  in the shell itself. When that command has a pipe, heredoc, here-string or redirect of its own,
+  the substitution reads text the guard cannot read. This fails closed for a heredoc and a
+  redirect too (`$(bash) <<< TEXT`), though shells open those only after the substitution ran.
+  `x=$( (bash) ); git status` reads the line's own stdin and stays allowed.
+
+  Not covered: a shell the feed reaches indirectly. Each is still allowed, and CC-1411 tracks
+  them, with a CC-1408 follow-up for the shells outside the list:
+  - a command word filled by `read`, which bash word-splits and runs as a command rather than
+    as a shell (`read -r l <<< TEXT; $l`). A command word the guard cannot resolve that is fed
+    text, such as `echo P | $b`, `echo P | ${SHELL:-bash}`, `echo P | $(echo bash)` or
+    `while read -r l; do $l; done < file`, is read as a shell and denies (CC-1411, above);
   - a wrapper the guard does not know, such as `echo P | busybox setsid bash`;
   - a shell outside the guard's list (follow-up to CC-1408): `echo P | rbash`,
-    `echo P | busybox sh`, `echo P | mksh`, `echo P | fish`;
-  - process substitution (CC-1416): `echo P > >(bash)`. The guard allows it, and real bash and
-    real zsh both run the push;
+    `echo P | mksh`, `echo P | fish`;
   - a pipe from a command whose output the guard cannot read (`curl … | bash`), on a line that
     cannot reach git or gh.
   - more generally: any shell the feed reaches through a command word, wrapper or shell name the
@@ -1491,8 +2002,10 @@ Not covered, by design or by cost:
 - text written to a file and then run (`printf … > f; bash f`), CC-1399; and encoded text the
   guard cannot decode, such as printf escapes, `base64 -d` or `xxd -r` piped to a shell;
 - a git alias whose lookup fails or takes over 1 s, that shadows an external `git-<name>`
-  command on `PATH`, or whose directory the guard cannot tell behind a command word the line does
-  not tie to git (`source ./env.sh; $x pnv`, TP-613);
+  command on `PATH`, or that only a directory the guard cannot tell defines, behind a command word
+  the line does not tie to git (`source ./env.sh; $x pnv` where the hook's directory has no `pnv`,
+  TP-613, CC-1315);
+- an untied command word whose subcommand is an expansion too, as in `env -C /x $X $Y`;
 - a `!` alias body that reads its arguments other than as `$1` to `$9`, `$@` or `$*`;
 - shell syntax the splitter misreads, such as `&>` or `case` patterns;
 - a variable whose value in the Bash tool's shell differs from the hook's although the command
@@ -1505,6 +2018,93 @@ Not covered, by design or by cost:
 - gh commands other than those above that post text, such as `gh release create --notes`,
   `gh gist create` and `gh pr close --comment`;
 - a file that changes between the guard's read and gh's.
+
+## The no-rewrite push policy (CC-1633)
+
+Every profile launches its agent with git pointed at a second guard dir, `<home>/git-hooks/no-rewrite`,
+instead of `<home>/git-hooks`. Every profile in the repo's `profiles/` and every builtin sets
+`"pushPolicy": "no-rewrite"` (CC-1649), and a profile that omits the field gets the same dir
+(CC-1650), so a profile file in `~/.agent-chat/profiles/`, coordinators and seats included, fails
+closed. A push that creates a new tag passes the policy, so coordinators still publish release
+tags. Only `"pushPolicy": "scan-only"` keeps the shared dir, where the leak scan alone decides.
+In-repo uses of `scan-only`, each with its reason:
+
+| Profile | Reason |
+| ------- | ------ |
+| none    |        |
+
+Its git shim dir is `<home>/git-hooks/git-bin`. Both sit under the
+guard's hooks root, so the PreToolUse hook's protected path covers them. Remote launch selects
+the same dir after `isPushPolicy` checks the carried field. No variable carries the policy: the
+broker bakes it into that dir's `pre-push` at each spawn, so nothing in the agent's environment
+switches it off.
+
+**Only the pre-push hook decides.** git hands it the ref updates it is about to make, after `-c`
+and `--config-env` options, config includes, `HOME` and `XDG_CONFIG_HOME`, `push.default`,
+refspec patterns, aliases and the dashed `git-push` name have all been resolved. The hook refuses
+the whole push when any update:
+
+- deletes a ref (an all-zero local sha), which includes a plain `--prune` deletion (observed on
+  git 2.53);
+- updates `refs/heads/main` or `refs/heads/master`;
+- names a remote ref outside `refs/heads/` and `refs/tags/`;
+- is not a fast-forward of the remote's tip, or its tip is not in the repository to check.
+
+It reads ancestry in a view of the repository's objects alone, with no replace refs, grafts or
+commit-graph, so the agent's repository state cannot fake a fast-forward. git leaves a mirror's
+deletions off the hook's input (observed on git 2.53). So the hook also reads
+`remote.<name>.mirror` with git's own env, which carries the push's `-c` options, includes and
+`HOME`, and refuses a mirror remote or a read that fails. A typed `--mirror` sets no config, but
+it pushes the local `refs/remotes/*` refs every clone holds, and the namespace check refuses those.
+
+The no-rewrite dir's git shim refuses a push whose resolved `core.hooksPath` is not that dir,
+the same equality check as for the shared dir; as there, a push whose every destination is a
+local path is let through. The PreToolUse hook has no push-policy rule of its own. It keeps its
+hook-integrity rules (`--no-verify`, `core.hooksPath`, `GIT_CONFIG_*`, aliases, and refusing what
+it cannot resolve), and it reads a dashed builtin such as `$(git --exec-path)/git-push` as
+`git push`.
+
+**Review boundary.** The policy is as strong as "the guard's hooks dir runs, and it is the
+no-rewrite dir". These routes defeat that, defeat the leak scan too, and are out of scope here:
+
+- GIT_CONFIG_* hook-path integrity: rewriting `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_0` or
+  `GIT_CONFIG_VALUE_0` with `read`, `for`, `printf -v`, `getopts`, `mapfile` or `let` (on main
+  for the leak scan as well), and `exec -c git push`, which clears the env;
+- the `--no-verify` spellings CC-1284 to CC-1287 track;
+- `git send-pack` and `git http-push`, which run no pre-push hook, and `gh api` ref writes
+  (CC-1636);
+- a `--mirror` push after the agent has deleted every non-branch, non-tag local ref, since git
+  hides mirror deletions from the hook.
+
+The only layer no agent input reaches is the server. One GitHub ruleset on `~ALL` branches, with
+"restrict deletions" and "block force pushes" and an empty bypass list, closes every row above.
+That is an owner ruleset write. The profile `disallowedTools` push rules remain a literal-text
+backstop.
+
+### Incident: a broker restarted from an agent session (CC-1653)
+
+On 2026-10-26 the broker was restarted by `scripts/restart-window.sh` run from an agent session.
+The new broker inherited that session's PATH, which began with the shared shim dir `git-bin` and
+a gh shim dir. Each spawn then wrote the no-rewrite shim `git-hooks/git-bin/git` with the first
+`git` on the broker's PATH as its real git, which was the shared shim. On every push the shared
+shim saw `core.hooksPath` set to `git-hooks/no-rewrite`, not its own guard `git-hooks`, and
+refused with `git-shim: push refused (hooks-path)`. No agent spawned after the restart could push.
+
+Three layers now close it:
+
+- `findRealGit` skips any `git` whose first 512 bytes carry the `# Written by agent-chat`
+  header, so no shim, wherever it sits, is baked as another's real git.
+- Every broker start (`agent-chat broker`, which the detached start and each auto-start run)
+  drops each PATH entry holding an agent-chat `git` or `gh` shim, from the inherited PATH, the
+  override and the recorded login PATH. It also drops `AGENT_CHAT_GIT_SHIM_DIR`, a
+  `GIT_EXEC_PATH` at a shim's mirror and the `core.hooksPath` `GIT_CONFIG_*` pair. Each launch
+  puts its own shims and env back.
+- `restart-window.sh` refuses when `AGENT_CHAT_NAME` is set or an agent-chat shim is on PATH.
+  Run it from the owner's terminal, or with the user manager's clean env:
+  `systemd-run --user --wait --pipe <checkout>/scripts/restart-window.sh`.
+
+The shim file is shared by every no-rewrite agent, so the next spawn after a clean restart
+rewrites it for all of them, including agents already running.
 
 ## Owner override and its trust limit
 
@@ -1561,7 +2161,8 @@ push guard should sit ahead of every other shim. Only a plan that sets the guard
 carries the variable. The owner's shell and the owner's own Claude sessions never see it.
 
 The shim is a `sh -p` script with the real git's absolute path baked in. That path is the first
-`git` on the broker's PATH whose realpath is not the shim, so the shim never calls itself.
+`git` on the broker's PATH whose realpath is not the shim and whose first 512 bytes do not carry
+the `# Written by agent-chat` header, so the shim never calls itself or another agent-chat shim.
 The path is not resolved further, so a package-manager upgrade does not strand it. The shim
 skips git's global options (`-C`, `-c`, `--git-dir` and the rest) to find the subcommand. The
 word `push` is matched by name. Another word that is not a git builtin is looked up as
@@ -1581,7 +2182,8 @@ refused with exit 2 and a line `git-shim: push refused (<rule>)` when:
 
 A `!` alias whose name is not on the shell alias allowlist is refused before it runs, push or
 not, with exit 2 and a line `git-shim: refused (shell-alias)` (CC-613). Inside a `!` alias git
-puts its exec-path first on PATH, so the body's own `git` skips the shim, and a body can build
+puts its exec-path first on PATH. That is the shim's mirror (TP-4249), so the body's own `git` by
+name is the shim, but a body can still run git by path and build
 `push` in more ways than any check can see (`echo hsup | rev | xargs -I% git %`, a `tr` or
 `base64 | sh` pipeline, a variable from the environment). So only named aliases run. The allowlist is `gitShellAliases` in `~/.agent-chat/config.json`,
 an array of alias names, and the edit is the owner's. Without it the list is empty and every
@@ -1662,39 +2264,62 @@ Every other command, and a push that passes,
 A builtin costs one `sh` start. An alias costs one `git config` read, a push one more, and a word
 that is no alias up to two more for `help.autocorrect`.
 
-Before any of that, the shim pins `GIT_ALLOW_PROTOCOL` (CC-1095), so every git it runs, a `!`
-alias body included, gets the caller's list cut down to `file:git:http:https:ssh`. An unset
-variable gets that whole list, and an empty one stays empty, which git reads as no transport.
-git reads this list over `protocol.*.allow` in every config scope, so a repository with
-`protocol.ext.allow=always` and an `ext::` remote, or `-c remote.<name>.vcs=ext`, fails with
-`transport 'ext' not allowed`. That holds under `GIT_ALLOW_PROTOCOL=ext`, `env -u
-GIT_ALLOW_PROTOCOL` or `unset` in a script, and a caller's narrower list, such as `https`, is kept.
-The same pin (`pinGitProtocols` in `src/git.ts`) is applied to every env agent-chat builds:
-`agentEnv` and the launch plan's env for a spawned agent, `gitChildEnv` for its own git, the
-burndown tick's subprocesses and worktree setup. The shim also refuses `git remote-ext`, and an
-alias that expands to it, with exit 2 and `git-shim: refused (ext-transport)`, because that
-helper runs its argument as a shell command without the transport check. The list keeps `file`,
-so local clones, test fixtures and a `file` submodule still work; leaving it out would break
-local-path clones. A remote helper outside the list, such as `persistent-https::` or
-`gcrypt::`, is refused for agents.
+Before any of that, the shim pins `ext` off (CC-1095) for every git it runs, a `!` alias body
+included. git reads `GIT_ALLOW_PROTOCOL` over `protocol.*.allow` in every config scope, so the shim
+no longer exports it for a caller who did not set it (CC-1336): that widened a caller's own `-c
+protocol.allow=never`, a global deny, or a clone template's or submodule's. It unsets the variable
+when it is unset or exactly `file:git:http:https:ssh`, the list `agentEnv` and the launch plan
+still write. Any other value is the caller's and is cut down to that list; an empty one stays
+empty, which git reads as no transport. Then the shim appends `protocol.ext.allow=never` as the
+last `GIT_CONFIG_COUNT` pair, unless it already is the last one. A count that is not a number, or
+a key or value unset below it, refuses with exit 2 and `git-shim: refused (config-count)`.
+
+That pair is command scope, which git ranks over every config file and include, and a protocol's
+own key beats `protocol.allow`. So a repository or global `protocol.ext.allow=always` or
+`protocol.allow=always` with an `ext::` remote, or `-c remote.<name>.vcs=ext`, fails with
+`transport 'ext' not allowed`, in a submodule child too. git resolves every other protocol from
+the config it reads at fetch time, so the shim reads none of it. Only `-c`, `--config-env` and
+`GIT_CONFIG_PARAMETERS` rank after the pair, so before it execs, the shim reads
+`protocol.ext.allow` under the caller's `-c` and `--config-env` options and refuses with exit 2
+and `git-shim: refused (ext-transport)` unless the last value is `never`, when a command-line
+`include.path` or `includeIf.*.path` is set (git evaluates its condition here, not in a repo the
+command creates), or when a read fails. That costs two `git config` starts a call. The shim also
+refuses `git remote-ext`, and an alias that expands to it, the same way, because that helper runs
+its argument as a shell command without the transport check.
+
+With no list exported, git's defaults apply, which changed two cases (CC-1607):
+
+- a `file://` or local-path submodule clone follows `protocol.file.allow=user`, which a submodule
+  child denies (CVE-2022-39253); a fixture that needs one passes `-c protocol.file.allow=always`;
+- a remote helper such as `persistent-https::` or `gcrypt::` follows `user`: it runs when the
+  agent names it, which could run the helper anyway, and is denied in a submodule.
+
+`pinGitProtocols` in `src/git.ts` still exports the list in every env agent-chat builds
+(`agentEnv`, the launch plan, `gitChildEnv`, the burndown tick, worktree setup), so git run
+outside the shim with that env is still widened until CC-1587. A real git that a shim-run git
+starts (a hook, `rebase -x`) inherits no list, so its own `-c protocol.ext.allow=always` runs
+`ext::`. That argv could set `GIT_ALLOW_PROTOCOL=ext` before with the same effect; CC-1095 covers
+`ext::` from config or a URL, and that stays denied in every file scope.
 
 Not covered:
 
 - an absolute git path (`/usr/bin/git push`), or `env -i`, which drops the shim from PATH;
-- `GIT_EXEC_PATH` or `--exec-path`;
+- `GIT_EXEC_PATH` set for a git run by path; a shim-run git restores the mirror, and the shim
+  refuses `--exec-path=<dir>` for any dir but the mirror with `git-shim: refused (exec-path)`;
+- `git send-pack`, which pushes refs without running the pre-push hook (observed through the shim
+  with a local bare remote);
 - a `git` that the agent puts ahead of the shim on its own PATH (the PreToolUse guard reads that
   command line);
-- a `git` binary inside git's exec-path directory, which git puts first on PATH for its hooks,
-  `!` aliases and `rebase --exec`. An unlisted `!` alias never runs (above), so only a listed
-  one is in this class: its body can build push at run time without any argument, such as
-  `echo hsup | rev | xargs -I% git %`, a `tr` or `base64 | sh` pipeline, or
-  `!git $P --no-verify origin main; true` run as `P=push git g`. One whose arguments or text
-  mention push is refused (above);
+- a git run by path inside a shell git starts for its hooks, `!` aliases and `rebase --exec`.
+  By name it finds the mirror's shim (above), so `echo hsup | rev | xargs -I% git %` or
+  `!git $P --no-verify origin main; true` run as `P=push git g` reach the shim. An unlisted `!`
+  alias never runs, so only a listed one is in this class, through `/usr/bin/git` or a PATH
+  reset in its body;
 - a listed `!` alias whose text an agent replaces, since the allowlist holds names and not alias
   text. Editing `.git/config` directly is one source; `git -c alias.<name>=...` and the
   `GIT_CONFIG_*` variables, set inside a script the PreToolUse guard does not read, are others;
 - an executable `git-<word>` on PATH or in git's exec-path: `git <word>` runs it unchecked, with
-  git's exec-path first on PATH as for a `!` alias;
+  the mirror first on PATH as for a `!` alias, so only a git it runs by path skips the shim;
 - pushing without git.
 
 The shim is live for an agent only after a broker restart picks up the

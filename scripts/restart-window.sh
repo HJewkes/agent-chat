@@ -71,6 +71,27 @@ rollback_cmd() { # rollback_cmd <checkout> <old head, or empty when unknown>
   echo "$cmd && agent-chat service restart"
 }
 
+# CC-1653: the restarted broker inherits this shell's env, and an agent session's shim dirs on its
+# PATH get baked into every later launch's git shim as the real git, which refuses every push.
+shim_on_path() {
+  local dir name dirs
+  IFS=: read -r -a dirs <<< "$PATH"
+  for dir in "${dirs[@]}"; do
+    for name in git gh; do
+      if grep -qa '^# Written by agent-chat' < <(head -c 512 "$dir/$name" 2>/dev/null); then
+        echo "$dir/$name"
+        return
+      fi
+    done
+  done
+}
+agent_session=""
+shim="$(shim_on_path)"
+[ -z "$shim" ] || agent_session="agent-chat shim $shim is on PATH"
+[ -z "${AGENT_CHAT_NAME:-}" ] || agent_session="AGENT_CHAT_NAME is set ($AGENT_CHAT_NAME)"
+[ -z "$agent_session" ] ||
+  blockers+=("this is an agent session ($agent_session), and the broker would inherit its shims; run it from the owner's terminal, or with a clean env: systemd-run --user --wait --pipe $(readlink -f "$0")")
+
 pids="$(running "$PUSH_RE")"
 [ -z "$pids" ] || blockers+=("a git push is running (pid $pids)")
 pids="$(running "$MERGE_RE")"
@@ -146,7 +167,7 @@ stage_and_swap() {
   git merge-base --is-ancestor HEAD "$new_head" || { echo "restart-window: origin/main is not a fast-forward of HEAD" >&2; return 1; }
   rm -rf "$stage" && mkdir "$stage" || return 1
   git archive "$new_head" | tar -x -C "$stage" || return 1
-  (cd "$stage" && npm ci && npm run build) || return 1
+  (cd "$stage" && npm ci && AGENT_CHAT_BUILD_COMMIT="$new_head" npm run build) || return 1
   echo "$old_head" > "$(head_file "$repo")" || return 1
   swap_in "$stage" "$repo" node_modules || return 1
   swap_in "$stage" "$repo" dist || { restore_prev; return 1; }
@@ -199,26 +220,30 @@ check() { # check <label> <ok: 0|1>
   if [ "$2" -eq 0 ]; then echo "ok: $1"; else echo "FAIL: $1"; failed=1; fi
 }
 # Counts broker.log lines (JSON, ISO ts) of one event at or after the restart, across the rotated file too.
+# An optional second argument counts only rows whose launcher field equals it.
 count() {
   node -e '
     const fs = require("fs")
-    const [dir, event, since] = process.argv.slice(1)
+    const [dir, event, since, launcher] = process.argv.slice(1)
     let n = 0
     for (const f of [`${dir}/broker.log`, `${dir}/broker.log.1`]) {
       if (!fs.existsSync(f)) continue
       for (const line of fs.readFileSync(f, "utf8").split("\n")) {
         try {
           const row = JSON.parse(line)
-          if (row.event === event && row.ts >= since) n++
+          if (row.event === event && row.ts >= since && (!launcher || row.launcher === launcher)) n++
         } catch {}
       }
     }
     console.log(n)
-  ' "$log_dir" "$1" "$started_at" 2>/dev/null || echo "?"
+  ' "$log_dir" "$1" "$started_at" "${2:-}" 2>/dev/null || echo "?"
 }
 
 n="$(count broker_started)"
 check "exactly one broker_started since restart (found $n)" "$([ "$n" = 1 ] && echo 0 || echo 1)"
+# TP-4347: a session's auto-start can win the race and still make the count above 1.
+n="$(count broker_started restart)"
+check "the broker was started by this restart (found $n with launcher restart)" "$([ "$n" = 1 ] && echo 0 || echo 1)"
 n="$(count ledger_shadow_error)"
 check "no ledger_shadow_error since restart (found $n)" "$([ "$n" = 0 ] && echo 0 || echo 1)"
 # Retries agent ls each second until its output parses or the deadline after the restart passes.

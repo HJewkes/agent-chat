@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { noAnswerMessage } from '../cli/restart-guard.js'
+import { HOST_PATH } from './helpers/git-shim-fixture.js'
 
 const SCRIPT = path.resolve(import.meta.dirname, '../../scripts/restart-window.sh')
 
@@ -25,7 +26,7 @@ echo "npm $*" >> "$SHIM_LOG"
 echo "cwd $PWD" >> "$SHIM_CWD_LOG"
 [ "$*" != "\${FAKE_NPM_FAIL:-}" ] || exit 1
 [ "$*" != "ci" ] || { mkdir -p node_modules; echo new > node_modules/marker; }
-[ "$*" != "run build" ] || { mkdir -p dist; echo new > dist/marker; }`),
+[ "$*" != "run build" ] || { mkdir -p dist; echo new > dist/marker; echo "\${AGENT_CHAT_BUILD_COMMIT:-unstamped}" > dist/build-commit; }`),
   rm: shim(`
 /bin/rm "$@" || exit
 for live in node_modules dist; do
@@ -45,7 +46,7 @@ case "$1 $2" in
     if [ -n "\${FAKE_RESTART_FAIL_THEN:-}" ]; then echo "$FAKE_RESTART_FAIL_THEN" >&2; exit 1; fi
     now=$(date -u +%Y-%m-%dT%H:%M:%S.999Z)
     for ((i = 0; i < \${FAKE_STARTED:-1}; i++)); do
-      echo "{\\"ts\\":\\"$now\\",\\"event\\":\\"broker_started\\"}" >> "$AGENT_CHAT_HOME/broker.log\${FAKE_LOG_SUFFIX:-}"
+      echo "{\\"ts\\":\\"$now\\",\\"event\\":\\"broker_started\\",\\"launcher\\":\\"\${FAKE_LAUNCHER:-restart}\\"}" >> "$AGENT_CHAT_HOME/broker.log\${FAKE_LOG_SUFFIX:-}"
     done
     for ((i = 0; i < \${FAKE_SHADOW_ERRORS:-0}; i++)); do
       echo "{\\"ts\\":\\"$now\\",\\"event\\":\\"ledger_shadow_error\\"}" >> "$AGENT_CHAT_HOME/broker.log\${FAKE_LOG_SUFFIX:-}"
@@ -126,7 +127,7 @@ afterEach(() => {
 })
 
 const shimEnv = (env: Record<string, string> = {}): Record<string, string> => ({
-  PATH: `${path.join(dir, 'bin')}:${process.env.PATH}`,
+  PATH: `${path.join(dir, 'bin')}:${HOST_PATH}`,
   HOME: dir,
   AGENT_CHAT_HOME: home,
   SHIM_LOG: log,
@@ -178,6 +179,30 @@ describe('restart-window process patterns', () => {
 })
 
 describe('restart-window pre-checks', () => {
+  it('refuses inside an agent session and names the owner terminal route (CC-1653)', () => {
+    const r = run({ AGENT_CHAT_NAME: 'tp-operator' })
+
+    expect(r.code).toBe(1)
+    expect(r.err).toContain('this is an agent session (AGENT_CHAT_NAME is set (tp-operator))')
+    expect(r.err).toContain("run it from the owner's terminal")
+    expect(r.err).toContain('systemd-run --user')
+    expect(r.calls).not.toContain('service restart')
+  })
+
+  it('refuses with an agent-chat shim dir on PATH (CC-1653)', () => {
+    const shimDir = path.join(dir, 'git-bin')
+    fs.mkdirSync(shimDir)
+    fs.writeFileSync(path.join(shimDir, 'git'), '#!/bin/sh -p\n# Written by agent-chat at each spawn.\n', {
+      mode: 0o755,
+    })
+
+    const r = run({ PATH: `${path.join(dir, 'bin')}:${shimDir}:${HOST_PATH}` })
+
+    expect(r.code).toBe(1)
+    expect(r.err).toContain(`agent-chat shim ${shimDir}/git is on PATH`)
+    expect(r.calls).not.toContain('service restart')
+  })
+
   it('exits 1 with the guard message when the restart refuses on an open ask', () => {
     const r = run({ FAKE_RESTART_FAIL: 'refusing to restart: unanswered ask from alice' })
 
@@ -325,6 +350,16 @@ describe('restart-window update and restart', () => {
     expect(fs.existsSync(`${repo}.staging`)).toBe(false)
   })
 
+  it('stamps the staged build with the commit it fetched, since the staging copy has no .git (CC-1728)', () => {
+    pushToOrigin('remote.txt')
+
+    expect(run().code).toBe(0)
+
+    expect(fs.readFileSync(path.join(repo, 'dist', 'build-commit'), 'utf8').trim()).toBe(
+      git('rev-parse', 'HEAD').trim(),
+    )
+  })
+
   it('exits 3 and says the broker may be down when the restart fails', () => {
     const r = run({ FAKE_RESTART_FAIL: 'Started, but nothing is answering' })
 
@@ -424,6 +459,7 @@ describe('restart-window post-checks', () => {
   it.each([
     ['no broker_started line', { FAKE_STARTED: '0' }, 'exactly one broker_started'],
     ['two broker_started lines', { FAKE_STARTED: '2' }, 'exactly one broker_started'],
+    ['a broker a session auto-started', { FAKE_LAUNCHER: 'auto' }, 'the broker was started by this restart'],
     ['a ledger_shadow_error line', { FAKE_SHADOW_ERRORS: '1' }, 'no ledger_shadow_error'],
     [
       'agent ls exiting non-zero',

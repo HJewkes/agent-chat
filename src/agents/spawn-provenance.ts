@@ -24,6 +24,9 @@ export const WORK_ROLE_CHOICES = `${WORK_ROLES.join(', ')}, fix-round-<n>`
 /** Shepherd names each fix-round successor by appending `-s<N>` to its predecessor's name. */
 const FIX_ROUND_SUFFIX = /(?:-s\d+)+$/
 
+/** TP-4560: the agent a chain of fix rounds started from, `<name>` for `<name>-s1-s2`; any other name is its own. */
+export const fixRoundRoot = (name: string): string => name.replace(FIX_ROUND_SUFFIX, '')
+
 /** Shepherd's own reviewers are named `rv-<owner>-<repo>-<pr>`. */
 const SHEPHERD_REVIEW = /^rv-/
 
@@ -106,13 +109,21 @@ export const isExperimentArm = (value: unknown): value is ExperimentArm => {
   return typeof id === 'string' && id.trim() !== '' && typeof arm === 'string' && arm.trim() !== ''
 }
 
+type AssignmentRequest = {
+  task?: string
+  workRole?: string
+  name: string
+  experiment?: ExperimentArm
+  slice?: string
+  routeOverride?: string
+}
+
 /** The task and role half, as row meta; `work_role_inferred` marks a role nobody stated. */
-export function assignmentMeta(
-  req: { task?: string; workRole?: string; name: string; experiment?: ExperimentArm },
-  profile: string,
-): Record<string, string> {
+export function assignmentMeta(req: AssignmentRequest, profile: string): Record<string, string> {
   return {
     ...(req.task === undefined ? {} : { task: req.task }),
+    ...(req.slice === undefined ? {} : { slice: req.slice }),
+    ...(req.routeOverride === undefined ? {} : { route_override: req.routeOverride }),
     ...(req.experiment === undefined
       ? {}
       : { experiment_id: req.experiment.id.trim(), experiment_arm: req.experiment.arm.trim() }),
@@ -125,7 +136,7 @@ export function assignmentMeta(
 /** Everything a spawn row carries: the worktree half from the allocation, the assignment half from the request. */
 export async function spawnProvenance(
   allocation: Allocation,
-  req: { task?: string; workRole?: string; name: string; experiment?: ExperimentArm },
+  req: AssignmentRequest,
   profile: string,
   git: GitRunner = runGit,
 ): Promise<Record<string, string>> {

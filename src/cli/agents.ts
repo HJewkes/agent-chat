@@ -1,7 +1,13 @@
 import os from 'node:os'
 import { accountReader, budgetMiss, formatBudget, readBudget } from '../agents/budget.js'
 import { findGitRoot } from '../git.js'
-import { callerName, filterRoster, newestByName, type RosterFilter } from '../agents/roster-filter.js'
+import {
+  callerName,
+  filterRoster,
+  isTransientSession,
+  newestByName,
+  type RosterFilter,
+} from '../agents/roster-filter.js'
 import { pairPresence, ROSTER_STATUSES, type RosterStatus } from '../agents/identity.js'
 import { porcelain, reclaim, sweepWorktrees, type SweptWorktree } from '../agents/isolation/sweep.js'
 import {
@@ -70,6 +76,7 @@ export async function agentLs(
     name?: string
     format?: string
     includeRetired?: boolean
+    all?: boolean
   } = {},
 ): Promise<void> {
   const filter = rosterFilter(options)
@@ -88,6 +95,7 @@ export async function agentLs(
   const agents = filterRoster(all, filter).filter(
     a =>
       (options.name === undefined || a.name === options.name) &&
+      (options.all === true || options.name !== undefined || !isTransientSession(a)) &&
       (states === undefined || states.has(pairPresence(a, { connected: connectedNames.has(a.name) }).status)),
   )
   const index = createProfileIndex()
@@ -282,7 +290,11 @@ function lsJsonRow(agent: AgentIdentity, connected: boolean, index: ProfileIndex
     // TP-4132: only on retired rows, so the default listing, which has none, keeps its shape.
     ...(agent.state === 'retired' ? { retired: true } : {}),
     inferred: agent.exit?.inferred === true,
+    // CC-1671 S4: only while marked, so every other row keeps its shape.
+    ...(agent.crashLoop === undefined ? {} : { crashLoop: agent.crashLoop }),
     spawnedAt: new Date(agent.spawnedAt).toISOString(),
+    // CC-1577: only once an exit is recorded, so a live row keeps its shape; the numeric field stays internal.
+    ...(agent.exitedAt === undefined ? {} : { exitedAt: new Date(agent.exitedAt).toISOString() }),
     contextK: retire?.contextK ?? null,
     retireK: retire?.retireK ?? null,
     retireDue: retire === undefined || retire.contextK === null ? null : retire.retireDue,
@@ -458,15 +470,23 @@ export async function agentSpawn(
   // entry for the human to read one from, and their shell is where the account
   // they think they are on actually lives.
   // CC-915: `--task` and `--role` land on the agent record; the broker validates the role.
+  // CC-1666: `--slice` and `--route-override` land on the spawn row for the router to read.
+  // `--worktree` adopts an existing tree, as the MCP tool's `worktree` does. It is also the cwd the
+  // broker checks (absolute, existing directory), because the cwd this sends would beat it.
   // CC-973: `--spawned-as` lets Shepherd or burndown claim a CLI spawn instead of the human.
   // CC-840: `--remote-control` asks for Remote Control; the broker refuses it for a worker profile.
   // CC-1059: `--host` names the machine to launch on; absent, a remote broker hands the launch back here.
+  // TP-4214: `--account` names the account or asks for the least-used one; the broker picks it.
   options: {
     briefing?: string
     briefStdin?: boolean
     configDir?: string
+    account?: string
     task?: string
     role?: string
+    slice?: string
+    routeOverride?: string
+    worktree?: string
     surface?: SurfaceName
     spawnedAs?: SpawnedAs
     remoteControl?: boolean
@@ -489,11 +509,15 @@ export async function agentSpawn(
       name,
       profile,
       brief,
-      cwd: process.cwd(),
+      cwd: options.worktree ?? process.cwd(),
+      ...(options.worktree === undefined ? {} : { worktree: options.worktree }),
       ...(options.briefing === undefined ? {} : { briefing: options.briefing }),
       ...(options.configDir === undefined ? {} : { configDir: options.configDir }),
+      ...(options.account === undefined ? {} : { account: options.account }),
       ...(options.task === undefined ? {} : { task: options.task }),
       ...(options.role === undefined ? {} : { workRole: options.role }),
+      ...(options.slice === undefined ? {} : { slice: options.slice }),
+      ...(options.routeOverride === undefined ? {} : { routeOverride: options.routeOverride }),
       ...(options.surface === undefined ? {} : { surface: options.surface }),
       ...(options.spawnedAs === undefined ? {} : { spawnedAs: options.spawnedAs }),
       ...(options.launchedBy === undefined ? {} : { launchedBy: options.launchedBy }),
@@ -510,6 +534,7 @@ export async function agentSpawn(
   )
 
   for (const warning of res.warnings ?? []) console.log(warning)
+  if (res.account !== undefined) console.log(`account: ${res.account}`)
   const on = res.host === undefined ? '' : ` on ${res.host}`
   console.log(res.ok ? `Spawned ${res.name} (${res.agentId})${on}.` : `Not spawned: ${res.reason}`)
   if (!res.ok && res.code !== undefined)
@@ -583,6 +608,9 @@ export async function agentBudget(
   const agents = filterRoster(all, filter)
 
   const wanted = newestByName(name === undefined ? agents : agents.filter(a => a.name === name))
+  const filtered = options.mine === true || options.spawner !== undefined || options.prefix !== undefined
+  // Matches `agent ls`: a filter that selects nobody is an empty answer, not a failure.
+  if (wanted.length === 0 && name === undefined && filtered) return { ok: true, lines: [] }
   if (wanted.length === 0) {
     return {
       ok: false,
