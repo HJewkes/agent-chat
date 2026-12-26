@@ -100,9 +100,12 @@ describe("find's -path and -ipath primaries are not a use of zsh's path (CC-1761
     },
   )
 
-  it.each(['-exec', '-execdir', '-ok', '-okdir'])('denies -path in a %s clause with no terminator', action => {
-    expect(checkCommand(`${FIND} ${action} print -path`, ctx)).toBe(REASONS.searchPathEnv)
-  })
+  it.each(['-exec', '-execdir', '-ok', '-okdir'])(
+    'denies -path in a %s clause with no terminator',
+    action => {
+      expect(checkCommand(`${FIND} ${action} print -path`, ctx)).toBe(REASONS.searchPathEnv)
+    },
+  )
 
   it.each([
     ["find . -path '*a*' -o -ipath '*b*'", [2, 5]],
