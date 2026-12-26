@@ -242,6 +242,8 @@ describe('a worker still running after its DONE report', () => {
   it('continues through resume_session once retired', async () => {
     const agent = await doneWorker()
     await sweep.pass()
+    // A requested config dir must sit under home, and CI's temp dir does not.
+    vi.spyOn(os, 'homedir').mockReturnValue(path.dirname(agent.configDir as string))
 
     const again = await sup.spawn({
       name: 'worker-a',
