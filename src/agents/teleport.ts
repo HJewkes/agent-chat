@@ -1154,7 +1154,7 @@ export class Teleport {
 
   /** CC-1754: a teleport of this agent is requested or under way, so nothing else may end it. */
   underWay(agentId: string): boolean {
-    return this.pending.has(agentId) || this.landings.has(agentId)
+    return this.pending.has(agentId) || this.starting.has(agentId) || this.landings.has(agentId)
   }
 
   /**

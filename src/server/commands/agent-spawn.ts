@@ -81,13 +81,7 @@ const args = z.object({
         'print-mode run cannot host Remote Control.',
     )
     .optional(),
-  keep_warm: z
-    .boolean()
-    .describe(
-      'Keep the agent for follow-up work after its DONE report: the broker then never ends or retires ' +
-        'it on its own, and you retire it by name. Default false.',
-    )
-    .optional(),
+  keep_warm: z.boolean().describe('Never auto-retire it after DONE; retire it by name.').optional(),
   resume_session: z
     .string()
     .describe(
