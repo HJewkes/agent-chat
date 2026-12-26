@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { checkCommand, REASONS, type GuardContext } from '../leak-guard/pretool.js'
+import { findPathPrimaries } from '../leak-guard/run-wrappers.js'
+import { parseShell } from '../leak-guard/shell-words.js'
 
 const ctx: GuardContext = {
   terms: { kind: 'ok', rules: [] },
@@ -97,4 +99,19 @@ describe("find's -path and -ipath primaries are not a use of zsh's path (CC-1761
       expect(checkCommand(command, ctx)).toBe(REASONS.searchPathEnv)
     },
   )
+
+  it.each(['-exec', '-execdir', '-ok', '-okdir'])('denies -path in a %s clause with no terminator', action => {
+    expect(checkCommand(`${FIND} ${action} print -path`, ctx)).toBe(REASONS.searchPathEnv)
+  })
+
+  it.each([
+    ["find . -path '*a*' -o -ipath '*b*'", [2, 5]],
+    ["find . -name -path -path '*a*'", [4]],
+    ["find . -path '*a*' -exec print -path x \\; -path y", [2]],
+    ["find . -path '*a*' -okdir print -path", [2]],
+    ["find $X -path '*a*'", []],
+    ['find . -path $X -path y', [2]],
+  ])('reads only the sure primaries of: %s', (line, expected) => {
+    expect(findPathPrimaries(parseShell(line)[0]?.marked ?? [], 1)).toEqual(expected)
+  })
 })
