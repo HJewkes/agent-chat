@@ -251,6 +251,7 @@ function addAgentCommands(program: Command): void {
     )
     .option('--launch-reason <text>', 'why it launched, recorded with --launched-by')
     .option('--remote-control', 'run with Remote Control (coordinator profiles only)')
+    .option('--keep-warm', 'never end or retire it automatically after its DONE report')
     .option(
       '--host <machine>',
       'the machine to launch on, a configured alias or a hostname (default: this one)',

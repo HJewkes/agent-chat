@@ -583,6 +583,10 @@
             "type": "boolean",
             "description": "Start the agent with Claude Code Remote Control, so it can be driven from claude.ai or a phone. Explicit opt-in, default false: a spawned agent never gets it otherwise. Coordinator profiles only: it is refused for a worker profile. Headless surfaces ignore it, because a print-mode run cannot host Remote Control."
           },
+          "keep_warm": {
+            "type": "boolean",
+            "description": "Never auto-retire it after DONE; retire it by name."
+          },
           "resume_session": {
             "type": "string",
             "description": "A Claude session uuid to CONTINUE instead of starting fresh, e.g. a retired agent's session id from agent_list. Its transcript must already exist under the account (config_dir) and cwd the agent will run in; otherwise the spawn is refused and names the path it checked. A retired worktree agent's removed worktree is re-created at its old path under the worktree budget, so pass isolation \"worktree\" and the repository as cwd. The brief becomes its next turn. For an agent that is finished but not retired, agent_resume is simpler."

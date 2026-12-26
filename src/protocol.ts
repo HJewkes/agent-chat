@@ -1145,6 +1145,8 @@ export type ClientMessage =
       inherit?: 'context'
       /** H-12: explicit opt-in to `--remote-control` for an interactive agent; headless ignores it. */
       remoteControl?: boolean
+      /** CC-1754: no automatic pass ends or retires the agent; a retire by name still does. */
+      keepWarm?: boolean
       /**
        * The Claude Code session id the requester claims to be forking, checked
        * against the one the broker observed for this connection and REFUSED when

@@ -1504,6 +1504,7 @@ Options:
                                this spawn as you; shown on the roster, grants nothing
   --launch-reason <text>       why it launched, recorded with --launched-by
   --remote-control             run with Remote Control (coordinator profiles only)
+  --keep-warm                  never end or retire it automatically after its DONE report
   --host <machine>             the machine to launch on, a configured alias or a hostname (default:
                                this one)
   -h, --help                   display help for command

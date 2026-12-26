@@ -81,6 +81,7 @@ const args = z.object({
         'print-mode run cannot host Remote Control.',
     )
     .optional(),
+  keep_warm: z.boolean().describe('Never auto-retire it after DONE; retire it by name.').optional(),
   resume_session: z
     .string()
     .describe(
@@ -213,6 +214,7 @@ function spawnFrame(input: SpawnArgs): Extract<ClientMessage, { t: 'spawn' }> {
     ...(owns === undefined ? {} : { owns }),
     ...(input.inherit === undefined ? {} : { inherit: input.inherit }),
     ...(input.remote_control === undefined ? {} : { remoteControl: input.remote_control }),
+    ...(input.keep_warm === true ? { keepWarm: true } : {}),
     ...(resumeSession === undefined ? {} : { resumeSession }),
     ...(predecessor === undefined ? {} : { predecessor }),
     ...(input.experiment === undefined ? {} : { experiment: input.experiment }),

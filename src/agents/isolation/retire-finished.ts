@@ -58,6 +58,8 @@ export interface FinishedRetirePort {
   ownership?(agent: AgentIdentity): string | undefined
   /** CC-1758: the role its spawn row recorded, never one resolved from today's profiles. */
   role?(agent: AgentIdentity): string | undefined
+  /** CC-1754: spawned with `keep_warm`, so only a retire by name takes it. */
+  keepWarm?(agentId: string): boolean
   /** CC-408: by id, so a stale row never resolves to the newest holder of its name. */
   retire(agentId: string, release?: { keepBranch: boolean }): Promise<{ ok: boolean; reason?: string }>
   git?: GitRunner
@@ -90,6 +92,8 @@ interface Planned {
   /** Set when the tree was already gone at the plan, so the retire keeps the branch and rechecks its commits. */
   parked?: ParkTarget
 }
+
+export const KEEP_WARM = 'spawned with keep_warm; retire it by name'
 
 const WORKER_PROFILE_TOKENS = new Set(['implementer', 'researcher', 'planner', 'explorer'])
 
@@ -220,6 +224,7 @@ async function finishedBlocker(
   const byState = liveBlocker(agent, port.tracked(agent.agentId)) ?? connectedBlocker(port, agent)
   if (byState) return byState
   if (agent.origin !== 'spawned') return 'not spawned by agent-chat; retire it by name'
+  if (port.keepWarm?.(agent.agentId)) return KEEP_WARM
   if (port.parking(agent.agentId)) return 'being parked'
   const target = reads.allocated(agent.agentId)
   if (stale && target !== undefined && existsSync(target.worktree))

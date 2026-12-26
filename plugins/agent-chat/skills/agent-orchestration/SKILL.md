@@ -500,6 +500,17 @@ After Concerns and Notes, a report may end with one optional line,
 context), or none>`, at most 200 characters after the colon. A report without it stays valid;
 the daily friction digest reads it as `^Friction: (.+)$`.
 
+### After DONE
+
+The broker can end and retire a worker that is still running after `Status: DONE` or
+`DONE_WITH_CONCERNS`: 2 minutes after the report when no direct message followed, else after 6 idle
+hours. The host's `autoRetire.whenDone` turns this on; the default only logs. So:
+
+- Expecting to send follow-up work? Spawn with `keep_warm: true`, and retire it by name when finished.
+- Your message after the report keeps the worker until it reports again.
+- To continue a retired worker, spawn with `resume_session` set to its session id.
+- `BLOCKED` and `NEEDS_CONTEXT` never trigger it, and reviewers and coordinators are never ended.
+
 ### The broker appends the contract
 
 `agent_spawn` appends the implementer or the reviewer block to the brief, with your registered

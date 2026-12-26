@@ -502,6 +502,23 @@ describe('the descendant', () => {
     expect(started.at(-1)?.reason).toBe('park')
   })
 
+  it('carries keep_warm to the successor, and adds it to none that lacked it (CC-1754)', async () => {
+    const plain = await spawnAgent()
+    const first = await supervisor.teleport({ subject: subject(plain), handoff: 'the handoff' })
+    await vi.advanceTimersByTimeAsync(0)
+    expect(spawnRowFor(first.agentId as string)?.meta.keep_warm).toBeUndefined()
+
+    const real = core.agents.spawnMeta.bind(core.agents)
+    vi.spyOn(core.agents, 'spawnMeta').mockImplementation(id => ({ ...real(id), keep_warm: 'true' }))
+    const second = await supervisor.teleport({
+      subject: subject(first.agentId as string),
+      handoff: 'the handoff',
+    })
+    await vi.advanceTimersByTimeAsync(0)
+
+    expect(spawnRowFor(second.agentId as string)?.meta.keep_warm).toBe('true')
+  })
+
   it('a teleport without a reason gets the handoff alone and records no reason', async () => {
     const agentId = await spawnAgent()
 

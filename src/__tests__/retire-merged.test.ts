@@ -129,6 +129,15 @@ describe('retireMerged', () => {
     expect(retire).not.toHaveBeenCalled()
   })
 
+  it('keeps a worker spawned with keep_warm', async () => {
+    const { port, retire } = makePort([agent()], { keepWarm: () => true })
+
+    expect(await retireMerged(port)).toMatchObject([
+      { action: 'kept', reason: expect.stringContaining('keep_warm') },
+    ])
+    expect(retire).not.toHaveBeenCalled()
+  })
+
   it('keeps a worker with another open PR on its branch', async () => {
     const skip = { activeRuns: async () => [], hasOpenPr: async () => true }
     const events = allocated('/nowhere/w')

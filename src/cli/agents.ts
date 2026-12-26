@@ -492,6 +492,7 @@ type SpawnOptions = {
   surface?: SurfaceName
   spawnedAs?: SpawnedAs
   remoteControl?: boolean
+  keepWarm?: boolean
   host?: string
   launchedBy?: Launcher
   launchReason?: string
@@ -513,6 +514,7 @@ function spawnOptionFields(options: SpawnOptions): Partial<SpawnFrame> {
     ...(options.launchedBy === undefined ? {} : { launchedBy: options.launchedBy }),
     ...(options.launchReason === undefined ? {} : { launchReason: options.launchReason }),
     ...(options.remoteControl === true ? { remoteControl: true } : {}),
+    ...(options.keepWarm === true ? { keepWarm: true } : {}),
     ...(options.host === undefined ? {} : { host: options.host }),
   }
 }

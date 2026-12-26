@@ -1152,6 +1152,11 @@ export class Teleport {
     })
   }
 
+  /** CC-1754: a teleport of this agent is requested or under way, so nothing else may end it. */
+  underWay(agentId: string): boolean {
+    return this.pending.has(agentId) || this.starting.has(agentId) || this.landings.has(agentId)
+  }
+
   /**
    * The human's veto. Resolved by name because that is what a human has in front
    * of them; there is no agent-facing path to here (see the header).
@@ -1737,6 +1742,7 @@ export class Teleport {
         parent: previous.parent ?? '',
         origin: previous.origin === 'adopted' ? 'adopted' : 'spawned',
         teleport_from: subject.agentId,
+        ...(previous.keep_warm === 'true' ? { keep_warm: 'true' } : {}),
         generation: String((Number.isFinite(generation) ? generation : 1) + 1),
         // CC-915: the session-origin reader sees only this row, and the successor keeps the tree and task.
         ...successorProvenance(this.core.agents.get(subject.agentId)),
