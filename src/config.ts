@@ -426,6 +426,27 @@ export function resolveAutoRetireOnReport(spawner: string): boolean {
   return false
 }
 
+const DEFAULT_IDLE_HOURS = 6
+
+/**
+ * CC-1754: what the broker does with a worker still running after its DONE report. `autoRetire.whenDone` is
+ * `"log"` (the default, which ends nothing), `true` or `false`; `autoRetire.idleHours` is the backstop for
+ * one that kept receiving mail. Read each pass. An invalid value is logged and read as its default.
+ */
+export function resolveAutoRetireWhenDone(): { mode: 'log' | boolean; idleMs: number } {
+  const { autoRetire } = readConfig()
+  const { whenDone = 'log', idleHours = DEFAULT_IDLE_HOURS } = isObject(autoRetire) ? autoRetire : {}
+  const modeValid = whenDone === 'log' || typeof whenDone === 'boolean'
+  if (!modeValid) logInvalidOnce({ key: 'autoRetire.whenDone', value: whenDone, fallback: 'log' })
+  const hoursValid = typeof idleHours === 'number' && Number.isFinite(idleHours) && idleHours > 0
+  if (!hoursValid)
+    logInvalidOnce({ key: 'autoRetire.idleHours', value: idleHours, fallback: DEFAULT_IDLE_HOURS })
+  return {
+    mode: modeValid ? whenDone : 'log',
+    idleMs: (hoursValid ? idleHours : DEFAULT_IDLE_HOURS) * 3_600_000,
+  }
+}
+
 /**
  * CC-1039: whether the broker parks a non-reviewer agent's clean, pushed tree when it exits.
  * `autoPark.onExit` is on by default; `false` turns it off. Read per exit, so a change needs no

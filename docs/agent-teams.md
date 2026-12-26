@@ -1610,6 +1610,37 @@ the agent. Neither step deletes the branch. An agent with no tree, such as a rev
 retired. The park and the retire write their usual seat-journal lines. A kept agent is logged as
 `auto_retire_kept` with the reason, and a retired one as `auto_retired`.
 
+Retire after DONE while still running (CC-1754, CC-1755) looks once a minute at live workers whose newest
+report in this run is `Status: DONE` or `DONE_WITH_CONCERNS`. `autoRetire.whenDone` is `"log"` by default,
+which writes one `would_retire` line per worker and ends nothing. `true` ends them and `false` turns the
+check off. Both keys are read on each pass:
+
+```json
+{ "autoRetire": { "whenDone": "log", "idleHours": 6 } }
+```
+
+| Rule          | Retires when                                                                               |
+| ------------- | ------------------------------------------------------------------------------------------ |
+| After DONE    | 2 minutes since the report, and no direct message to or from the worker since              |
+| Idle backstop | `idleHours` since the report or the last tool call other than `chat_*`, whichever is later |
+
+A message from the spawner or the human after the report stops both rules until the worker reports
+again. Only a plain worker is considered: spawned by agent-chat, recorded role `worker`, and an
+implementer, researcher, planner or explorer profile that is not a reviewer by profile, name or role.
+These also keep it: another host, `keep_warm`, a turn or background task in progress, something typed in
+its window since the report, an open question or approval, spooled mail, a live agent it spawned, a held
+burndown claim, uncommitted or unpushed work, another tenant of its tree, or an open PR no Shepherd
+run holds. Whatever cannot be read keeps it too.
+
+The broker sends SIGTERM, waits for the process and the name to go, then parks and retires as above, and
+the branch is kept. If a file or a message appears meanwhile, the agent stays exited and `agent_resume`
+brings it back. A retired worker continues through `agent_spawn` with `resume_session`. Log lines are
+`would_retire`, `idle_done_retired`, `idle_done_kept` and `idle_done_ended` (ended but not retired), each
+with its reason and written only when it changes.
+
+`agent_spawn` with `keep_warm: true` (`agent spawn --keep-warm`) marks a worker you will give follow-up
+work. No automatic pass ends or retires it, a teleport carries the mark, and you retire it by name.
+
 Park at exit (CC-1039) is on by default. When a spawned agent that is not a reviewer exits
 normally, the broker parks its allocated tree under the `agent park` rules without waiting for CI
 and without the CC-921 opt-in. Normally means the exit did not fail, was not cancelled, and is not

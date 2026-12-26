@@ -643,6 +643,11 @@ export class SocketServer {
     this.supervisor.startMergedRetire()
   }
 
+  /** CC-1754: called once the socket is listening; `close` stops it with the supervisor. */
+  startIdleDoneRetire(): void {
+    this.supervisor.startIdleDoneRetire()
+  }
+
   /** `/health` and `/api/lifecycle` readings, absent while the ledger shadow is off. */
   lifecycle(): HttpAppOptions['lifecycle'] {
     const verifier = this.verifier
@@ -695,6 +700,7 @@ export class SocketServer {
       // copies is decided in the supervisor, from this requester's own registry
       // entry, so the refusals land in the log with every other spawn refusal.
       ...(msg.inherit === undefined ? {} : { inherit: msg.inherit }),
+      ...(msg.keepWarm === true ? { keepWarm: true } : {}),
       ...(msg.remoteControl === undefined ? {} : { remoteControl: msg.remoteControl }),
       ...(msg.forkFrom === undefined ? {} : { forkFrom: msg.forkFrom }),
       ...(msg.resumeSession === undefined ? {} : { resumeSession: msg.resumeSession }),

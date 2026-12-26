@@ -194,6 +194,17 @@ import type { MergedPr } from './isolation/merged-pr.js'
 import { readPrState } from './isolation/pr-state.js'
 import { retireAtReport, type ReportRetirePort } from './isolation/retire-at-report.js'
 import {
+  IDLE_DONE_EVERY_MS,
+  IdleDoneSweep,
+  MAIL_LIMIT,
+  mailVerdict,
+  RETIRED_WHEN_DONE,
+  type DoneReport,
+  type IdleDonePort,
+  type MailSince,
+  type WhenDone,
+} from './isolation/retire-idle-done.js'
+import {
   MERGED_RETIRE_EVERY_MS,
   passPrReads,
   retireMerged,
@@ -684,6 +695,7 @@ function remoteSpawnMeta(
     ...(req.spawnedAs === undefined ? {} : { spawned_as: req.spawnedAs }),
     ...callerAgentMeta(req),
     ...launchMeta(req),
+    ...keepWarmMeta(req),
     // The worktree half of provenance reads git on this host, which holds no copy of that cwd.
     ...assignmentMeta(req, profile.name),
     host: draft.site.host,
@@ -790,6 +802,8 @@ export interface SpawnRequest {
   spawnerIsSession?: boolean
   /** The session id the requester claims as its own. Checked, never trusted. */
   forkFrom?: string
+  /** CC-1754: no automatic pass ends or retires it. */
+  keepWarm?: boolean
   /** CC-126: continue this Claude session uuid instead of minting one. */
   resumeSession?: string
   /** CC-133: the agent whose work this one takes over; its last report and branch are briefed. */
@@ -856,6 +870,9 @@ const callerAgentMeta = (req: { callerAgent?: string; humanUnproven?: string }):
   ...(req.callerAgent === undefined ? {} : { caller_agent: req.callerAgent }),
   ...(req.humanUnproven === undefined ? {} : { human_unproven: req.humanUnproven }),
 })
+
+const keepWarmMeta = (req: SpawnRequest): Record<string, string> =>
+  req.keepWarm === true ? { keep_warm: 'true' } : {}
 
 const launchMeta = (req: { launchedBy?: Launcher; launchReason?: string }): Record<string, string> =>
   req.launchedBy === undefined
@@ -1109,6 +1126,8 @@ export interface SupervisorOptions {
   shepherdSkip?: ShepherdSkipPort
   /** CC-921: whether a spawner opted in to retire-at-final-report. Needs `shepherdSkip` too. */
   autoRetireOnReport?: (spawner: string) => boolean
+  /** CC-1754: read each pass; absent, no live worker is ever ended. Needs `shepherdSkip` too. */
+  autoRetireWhenDone?: () => WhenDone
   /** CC-1039: whether a non-reviewer's tree is parked at exit (`autoPark.onExit`). Absent is off, so tests own it. */
   autoParkOnExit?: () => boolean
   /** CC-1039: why a held burndown claim still reads a tree. Absent is no hold. */
@@ -1229,6 +1248,9 @@ function integrityRefusal(agentId: string, verdict: Exclude<Verdict, { ok: true 
     `${verdict.principal}; only the human's own \`agent-chat agent resume\` re-baselines it`
   )
 }
+
+/** Queue items whose sender waits on the human. */
+const ASKS: ReadonlySet<string> = new Set(['question', 'approval_request', 'endorse_request'])
 
 /** Who a run's return-contract report may go to. */
 const reportRecipients = (spawner: string): string[] =>
@@ -1425,6 +1447,7 @@ export class Supervisor implements TeleportHost {
   private readonly footprint: FootprintSampler
   private stopFootprint: (() => void) | undefined
   private stopMergedRetire: (() => void) | undefined
+  private stopIdleDone: (() => void) | undefined
   private readonly drainState = new DrainState()
   private readonly settleMs: number
   private readonly attachMs: number
@@ -1449,6 +1472,7 @@ export class Supervisor implements TeleportHost {
   private readonly seatJournal: SeatJournal | undefined
   private readonly shepherdSkip: ShepherdSkipPort | undefined
   private readonly autoRetireOnReport: ((spawner: string) => boolean) | undefined
+  private readonly autoRetireWhenDone: (() => WhenDone) | undefined
   private readonly autoParkOnExit: (() => boolean) | undefined
   private readonly burndownTreeHold: ((tree: string) => string | undefined) | undefined
   private readonly launcherRunning: LauncherProbe
@@ -1498,6 +1522,7 @@ export class Supervisor implements TeleportHost {
     this.seatJournal = options.seatJournal
     this.shepherdSkip = options.shepherdSkip
     this.autoRetireOnReport = options.autoRetireOnReport
+    this.autoRetireWhenDone = options.autoRetireWhenDone
     this.autoParkOnExit = options.autoParkOnExit
     this.burndownTreeHold = options.burndownTreeHold
     this.launcherRunning = options.launcherRunning ?? psLauncherProbe
@@ -2065,6 +2090,7 @@ export class Supervisor implements TeleportHost {
       parking: agentId => this.parking.has(agentId),
       presence: agent => this.namePresence(agent),
       lastReport: agent => this.lastReportText(agent),
+      keepWarm: agentId => this.isKeptWarm(agentId),
       treeHold: tree => treeHold?.(tree),
       skip,
       readPr,
@@ -2073,6 +2099,110 @@ export class Supervisor implements TeleportHost {
     })
     for (const { action, ...detail } of results)
       logEvent(action === 'retired' ? 'merged_retired' : 'merged_retire_kept', detail)
+  }
+
+  /** CC-1754: ends and retires workers left running after their DONE report, on an unref'd interval. */
+  startIdleDoneRetire(everyMs = IDLE_DONE_EVERY_MS): void {
+    this.stopIdleDone?.()
+    const sweep = this.idleDoneSweep()
+    if (sweep === undefined) return
+    this.stopIdleDone = startMergedRetireSweep(async () => void (await sweep.pass()), everyMs)
+  }
+
+  /** Undefined without Shepherd's reads or the setting. */
+  idleDoneSweep(): IdleDoneSweep | undefined {
+    const { autoRetireWhenDone: settings, shepherdSkip: skip } = this
+    if (settings === undefined || skip === undefined) return undefined
+    return new IdleDoneSweep(this.idleDonePort(settings, skip), ({ action, ...detail }) =>
+      logEvent(action === 'would_retire' ? action : `idle_done_${action}`, detail),
+    )
+  }
+
+  private idleDonePort(settings: () => WhenDone, skip: ShepherdSkipPort): IdleDonePort {
+    return {
+      settings,
+      roster: () => this.core.agents.roster(),
+      current: agentId => this.core.agents.get(agentId),
+      role: agent => this.core.agents.spawnMeta(agent.agentId).role,
+      keepWarm: agentId => this.isKeptWarm(agentId),
+      remoteHost: agent => remoteHostOf(agent),
+      busy: agent => this.endBlocker(agent),
+      lastReport: agent => this.lastReport(agent),
+      mailSince: (agent, report) => this.mailSince(agent, report),
+      waitsOnAnswer: name =>
+        this.core.events.openQuestions(name).length > 0 ||
+        this.core.events.humanQueue().some(i => i.from === name && ASKS.has(i.kind)),
+      spoolDir: inboxSpoolDir,
+      transcript: agent => (agent.sessionId ? identityTranscript(agent).path : undefined),
+      target: agentId => allocatedWorktree(this.core.events.agentEvents(), agentId),
+      treeHold: tree => this.burndownTreeHold?.(tree),
+      skip,
+      end: agent => this.endIdleDone(agent),
+      retire: (agentId, unwanted) => this.retireEnded(agentId, skip, unwanted),
+      now: () => Date.now(),
+    }
+  }
+
+  private mailSince(agent: AgentIdentity, report: DoneReport): MailSince {
+    const { events } = this.core
+    const inbox = events.inboxSince(agent.name, events.rowIdOf(report.msgId) ?? 0, MAIL_LIMIT)
+    const sent = events.lastMessageFrom(agent.name, { since: report.at })
+    return mailVerdict(inbox, sent?.msgId, report, [HUMAN, ...reportRecipients(agent.spawnedBy)])
+  }
+
+  /** Stricter than `namePresence`: an unbound connection may be someone else's process, so it is never signalled. */
+  private endBlocker(agent: AgentIdentity): string | undefined {
+    const { agentId, name } = agent
+    const conn = this.core.registry.connFor(name)
+    if (conn === undefined || this.core.registry.entryFor(conn)?.agentId !== agentId)
+      return 'its connection is not its own'
+    if (this.core.registry.hostPidFor(name) === undefined) return 'it reported no process id'
+    if (this.teleporter.underWay(agentId)) return 'it is teleporting'
+    const entry = this.live.get(agentId)
+    if (this.parking.has(agentId) || this.resuming.has(agentId))
+      return 'a park or a launch of it is under way'
+    if (entry?.cancelReason !== undefined || entry?.teleporting === true) return 'it is already being ended'
+    return undefined
+  }
+
+  private endIdleDone(agent: AgentIdentity): { ok: boolean; reason?: string; gone?: Promise<boolean> } {
+    const { name, agentId } = agent
+    const pid = this.core.registry.hostPidFor(name)
+    if (pid === undefined) return { ok: false, reason: 'it reported no process id' }
+    const ended = this.endSession(name, pid, this.core.registry.hostFor(name))
+    if (!ended.ok) return ended
+    const entry = this.live.get(agentId)
+    if (entry !== undefined) entry.cancelReason = RETIRED_WHEN_DONE
+    return { ok: true, gone: this.holdingLaunch(agent, () => this.recordEnded(agent, pid, entry)) }
+  }
+
+  /** Records the exit itself: a visible agent has no exit event, and one from before a restart has no `live` entry. */
+  private async recordEnded(agent: AgentIdentity, pid: number, entry: Live | undefined): Promise<boolean> {
+    await this.waitForNameFree(agent.name)
+    const deadline = Date.now() + this.nameFreeMs
+    while (this.processProbe.isAlive(pid) && Date.now() < deadline)
+      await new Promise(resolve => setTimeout(resolve, NAME_FREE_POLL_MS))
+    if (this.processProbe.isAlive(pid) || this.core.registry.connFor(agent.name) !== undefined) return false
+    if (entry !== undefined)
+      await this.recordExit(agent.agentId, { code: null, signal: 'SIGTERM', inferred: true }, entry)
+    else if (this.core.agents.get(agent.agentId)?.state !== 'exited')
+      this.recordInferredExit(agent, { dead: true, pid, reason: RETIRED_WHEN_DONE }, RETIRED_WHEN_DONE)
+    return true
+  }
+
+  private retireEnded(agentId: string, skip: ShepherdSkipPort, unwanted: () => string | undefined) {
+    const port = this.reportRetirePort(() => true, skip)
+    return retireAtReport(
+      {
+        ...port,
+        park: id => this.parkById(id, { checkProcesses: true }),
+        retire: async id => {
+          const reason = unwanted()
+          return reason === undefined ? port.retire(id) : { ok: false, reason }
+        },
+      },
+      agentId,
+    )
   }
 
   /** CC-1669 S2: checks for idle print hosts with waiting mail on an unref'd interval. */
@@ -3570,6 +3700,7 @@ export class Supervisor implements TeleportHost {
         ...(req.spawnedAs === undefined ? {} : { spawned_as: req.spawnedAs }),
         ...callerAgentMeta(req),
         ...launchMeta(req),
+        ...keepWarmMeta(req),
         // CC-915: read by the session-origin miner, which sees only this row's meta.
         ...provenance,
         // CC-1059: where it launched, so a later reader can tell a remote agent from a local one.
@@ -4510,6 +4641,7 @@ export class Supervisor implements TeleportHost {
       presence: (agent: AgentIdentity) => this.namePresence(agent),
       ownership: (agent: AgentIdentity) => this.checkOwnership(agent, claim, 'retire'),
       role: (agent: AgentIdentity) => this.core.agents.spawnMeta(agent.agentId).role,
+      keepWarm: (agentId: string) => this.isKeptWarm(agentId),
       retire: (agentId, release) => this.retireById(agentId, req.caller, release, claim),
       now: () => Date.now(),
       ...(this.shepherdSkip === undefined ? {} : { skip: this.shepherdSkip }),
@@ -4519,8 +4651,9 @@ export class Supervisor implements TeleportHost {
 
   /** CC-921: park and retire an opted-in spawner's agent that exited on a final report; logs why when it keeps one. */
   private async retireIfReported(agentId: string): Promise<void> {
-    const port = this.reportRetirePort()
-    if (port === undefined) return
+    const enabledFor = this.autoRetireOnReport
+    if (enabledFor === undefined || this.shepherdSkip === undefined) return
+    const port = this.reportRetirePort(enabledFor, this.shepherdSkip)
     const result = await retireAtReport(port, agentId)
     if (result.action === 'kept')
       logEvent('auto_retire_kept', { agentId, name: result.name, reason: result.reason })
@@ -4569,25 +4702,35 @@ export class Supervisor implements TeleportHost {
     }
   }
 
-  private lastReportText(agent: AgentIdentity): string | undefined {
+  private lastReport(agent: AgentIdentity): DoneReport | undefined {
     return this.core.events.lastStatusReport(
       agent.name,
       reportRecipients(agent.spawnedBy),
       this.core.runStartedAt(agent),
-    )?.text
+    )
   }
 
-  private reportRetirePort(): ReportRetirePort | undefined {
-    const enabledFor = this.autoRetireOnReport
-    if (enabledFor === undefined || this.shepherdSkip === undefined) return undefined
+  private lastReportText(agent: AgentIdentity): string | undefined {
+    return this.lastReport(agent)?.text
+  }
+
+  private isKeptWarm(agentId: string): boolean {
+    return this.core.agents.spawnMeta(agentId).keep_warm === 'true'
+  }
+
+  private reportRetirePort(
+    enabledFor: ReportRetirePort['enabledFor'],
+    skip: ShepherdSkipPort,
+  ): ReportRetirePort {
     return {
       current: agentId => this.core.agents.get(agentId),
       roster: () => this.core.agents.roster(),
       events: () => this.core.events.agentEvents(),
       enabledFor,
       lastReport: agent => this.lastReportText(agent),
+      keepWarm: agentId => this.isKeptWarm(agentId),
       tracked: agentId => this.live.has(agentId),
-      skip: this.shepherdSkip,
+      skip,
       park: agentId => this.parkById(agentId),
       retire: agentId => this.retireById(agentId, 'agent-chat', { keepBranch: true }),
     }
@@ -6183,6 +6326,7 @@ export class Supervisor implements TeleportHost {
     clearInterval(this.idlePrintTimer)
     this.stopFootprint?.()
     this.stopMergedRetire?.()
+    this.stopIdleDone?.()
     for (const entry of this.live.values()) {
       if (entry.settle) clearTimeout(entry.settle)
       if (entry.attachCeiling) clearTimeout(entry.attachCeiling)

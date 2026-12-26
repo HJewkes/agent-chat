@@ -15,6 +15,7 @@ import {
   resolveProcessGuardMode,
   resolveProcessKillBytes,
   resolveAutoRetireOnReport,
+  resolveAutoRetireWhenDone,
   resolveAutoParkOnExit,
   resolveAccountRotation,
 } from '../config.js'
@@ -122,6 +123,7 @@ export async function startBroker(options: StartBrokerOptions = {}): Promise<net
   socketServer.startIdlePrintWake()
   if (!isEphemeralHome(home())) socketServer.startFootprintSampling()
   if (!isEphemeralHome(home())) socketServer.startMergedRetire()
+  if (!isEphemeralHome(home())) socketServer.startIdleDoneRetire()
   const stopReaper = startBrokerReaper()
   const stopAgeOut = startAgeOutSweep(core)
   const stopOrphanSweep = startOrphanSweep(
@@ -316,6 +318,7 @@ export function openServices(ephemeral = isEphemeralHome(home())): {
         }),
         shepherdSkip: cliShepherdSkipPort,
         autoRetireOnReport: resolveAutoRetireOnReport,
+        autoRetireWhenDone: resolveAutoRetireWhenDone,
         autoParkOnExit: resolveAutoParkOnExit,
         burndownTreeHold: (tree: string) => burndownTreeHold(burndownLedgerPath(), tree),
         seatBudget: { read: (spawn: SeatSpawnRequest) => readSeatSpawn(defaultAutonomyRoot(), spawn) },

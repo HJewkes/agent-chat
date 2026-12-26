@@ -10,6 +10,7 @@ import { parkable } from './retire-at-report.js'
 import {
   adopterBlocker,
   connectedBlocker,
+  KEEP_WARM,
   liveBlocker,
   memoizedSkip,
   type NamePresence,
@@ -47,6 +48,8 @@ export interface MergedRetirePort {
   /** This broker still watches the agent's process. */
   tracked(agentId: string): boolean
   parking(agentId: string): boolean
+  /** CC-1754: spawned with `keep_warm`, so no automatic path retires it. */
+  keepWarm?(agentId: string): boolean
   presence(agent: AgentIdentity): NamePresence
   /** The text of the agent's last report to its spawner in this run, if any. */
   lastReport(agent: AgentIdentity): string | undefined
@@ -134,6 +137,7 @@ async function retireOne(
 }
 
 function stateBlocker(port: MergedRetirePort, agent: AgentIdentity): string | undefined {
+  if (port.keepWarm?.(agent.agentId)) return KEEP_WARM
   if (port.parking(agent.agentId)) return 'being parked'
   return liveBlocker(agent, port.tracked(agent.agentId)) ?? connectedBlocker(port, agent)
 }

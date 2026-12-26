@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs'
 import type { AgentEventRow } from '../../broker/event-store.js'
 import type { AgentIdentity } from '../../protocol.js'
 import { allocatedWorktree, type ParkTarget } from './park.js'
-import { adopterBlocker, liveBlocker } from './retire-finished.js'
+import { adopterBlocker, KEEP_WARM, liveBlocker } from './retire-finished.js'
 import { shepherdSkip, type ShepherdSkipPort } from './shepherd-skip.js'
 
 /**
@@ -23,6 +23,8 @@ export interface ReportRetirePort {
   enabledFor(spawner: string): boolean
   /** The text of the agent's last report to its spawner in this run, if any. */
   lastReport(agent: AgentIdentity): string | undefined
+  /** CC-1754: spawned with `keep_warm`, so no automatic path retires it. */
+  keepWarm?(agentId: string): boolean
   /** This broker still watches the agent's process. */
   tracked(agentId: string): boolean
   skip: ShepherdSkipPort
@@ -43,6 +45,7 @@ export async function retireAtReport(port: ReportRetirePort, agentId: string): P
   if (agent?.origin !== 'spawned' || !port.enabledFor(agent.spawnedBy)) return { action: 'off' }
   const kept = (reason: string): ReportRetireResult => ({ action: 'kept', name: agent.name, reason })
   try {
+    if (port.keepWarm?.(agentId)) return kept(KEEP_WARM)
     if (!isFinishedReport(port.lastReport(agent) ?? '')) return kept(NOT_FINISHED)
     const target = allocatedWorktree(port.events(), agentId)
     const blocked =
