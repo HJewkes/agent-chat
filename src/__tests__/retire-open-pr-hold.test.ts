@@ -7,7 +7,7 @@ import {
   reviewedAgentName,
   type OpenPrRead,
 } from '../agents/isolation/open-pr-hold.js'
-import { allocatedWorktree } from '../agents/isolation/park.js'
+import { allocatedWorktree, allocationLookup } from '../agents/isolation/park.js'
 import type { AgentIdentity } from '../protocol.js'
 
 /** CC-1325: the bulk finished retire keeps implementers and reviewers whose PR GitHub reports open. */
@@ -48,8 +48,9 @@ async function holdFor(
   read: OpenPrRead,
 ): Promise<string | undefined> {
   const self = roster.find(a => a.name === name) ?? agent(name)
-  const target = allocatedWorktree(events, self.agentId)
-  return openPrHold(read, heldBranches(self, target, roster, events))
+  const lookup = allocationLookup(() => events)
+  const target = lookup(self.agentId)
+  return openPrHold(read, heldBranches(self, target, roster, lookup))
 }
 
 describe('reviewedAgentName', () => {
@@ -64,6 +65,26 @@ describe('reviewedAgentName', () => {
   it('does not read a name that only contains "review" as a reviewer', () => {
     expect(reviewedAgentName('tc-x-1-reviewer')).toBeUndefined()
     expect(reviewedAgentName('tc-x-1-a')).toBeUndefined()
+  })
+})
+
+describe('allocationLookup', () => {
+  it('sees an allocation row added after the first lookup, and the newest row of an agent wins', () => {
+    const events = [allocated('w', 'agent-chat/w')]
+    const lookup = allocationLookup(() => [...events])
+    expect(lookup('id-late')).toBeUndefined()
+
+    events.push(allocated('late', 'agent-chat/late'), allocated('w', 'agent-chat/w-v2'))
+
+    expect(lookup('id-late')?.branch).toBe('agent-chat/late')
+    expect(lookup('id-w')?.branch).toBe('agent-chat/w-v2')
+  })
+
+  it('reads a newest row that is not a worktree as none, as the backwards search does', () => {
+    const events = [allocated('w', 'agent-chat/w'), { ...allocated('w', ''), meta: { strategy: 'none' } }]
+
+    expect(allocationLookup(() => events)('id-w')).toBeUndefined()
+    expect(allocatedWorktree(events, 'id-w')).toBeUndefined()
   })
 })
 

@@ -234,6 +234,54 @@ describe('the skip rules', () => {
     expect(fs.existsSync(owner.cwd)).toBe(true)
   })
 
+  /** Runs `act` once planning is over, just before the first planned retire starts. */
+  const afterPlanning = (act: () => Promise<void> | void): void => {
+    const retireById = sup.retireById.bind(sup)
+    vi.spyOn(sup, 'retireById').mockImplementationOnce(async (...args) => {
+      await act()
+      return retireById(...args)
+    })
+  }
+
+  // Kills: `worktreeTenancy` dropped, on the grounds that the plan already looked.
+  it('refuses the retire when another agent moves into the folder after planning', async () => {
+    const owner = await finishedIn('cc-owner', makeRepo())
+    pastGrace()
+    afterPlanning(async () => {
+      await spawnIn('heir', owner.cwd, { worktree: owner.cwd, isolation: 'worktree' })
+    })
+
+    const out = await sup.retireFinished({ prefix: 'cc-' })
+
+    expect(out.plan).toEqual([{ name: 'cc-owner', action: 'retire' }])
+    expect(out.results[0]).toMatchObject({ ok: false, reason: expect.stringContaining('heir (not retired)') })
+    expect(stateOf('cc-owner')).toBe('exited')
+    expect(fs.existsSync(owner.cwd)).toBe(true)
+  })
+
+  // Kills: `worktreeTenancy` reading a path the pass remembered.
+  it('refuses the retire when a link the plan resolved elsewhere now leads into the folder', async () => {
+    const owner = await finishedIn('cc-owner', makeRepo())
+    const link = path.join(tmp('bulk-link-'), 'work')
+    fs.symlinkSync(tmp('bulk-elsewhere-'), link)
+    const mover = await spawnIn('mover', link, { isolation: 'none' })
+    expect(mover.cwd).toBe(link)
+    pastGrace()
+    afterPlanning(() => {
+      fs.unlinkSync(link)
+      fs.symlinkSync(owner.cwd, link)
+    })
+
+    const out = await sup.retireFinished({ prefix: 'cc-' })
+
+    expect(out.plan).toEqual([{ name: 'cc-owner', action: 'retire' }])
+    expect(out.results[0]).toMatchObject({
+      ok: false,
+      reason: expect.stringContaining('mover (not retired)'),
+    })
+    expect(fs.existsSync(owner.cwd)).toBe(true)
+  })
+
   // Kills: `uncommitted` treating a failed `git status` as a clean tree.
   it('skips a tree git cannot read, and says so', async () => {
     const agent = await finishedIn('cc-broken', makeRepo())

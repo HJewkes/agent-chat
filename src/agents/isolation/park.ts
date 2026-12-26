@@ -85,7 +85,30 @@ export interface ParkTarget extends WorktreeRecord {
 }
 
 export function allocatedWorktree(rows: readonly AgentEventRow[], agentId: string): ParkTarget | undefined {
-  const meta = rows.findLast(row => row.kind === 'isolation_allocated' && row.ref === agentId)?.meta
+  return targetOf(rows.findLast(row => row.kind === 'isolation_allocated' && row.ref === agentId))
+}
+
+export type AllocationLookup = (agentId: string) => ParkTarget | undefined
+
+/**
+ * `allocatedWorktree` for a pass that asks about many agents. Rows are only appended, so each lookup
+ * indexes just the ones past the last it read, and still sees a row added mid-pass.
+ */
+export function allocationLookup(rows: () => readonly AgentEventRow[]): AllocationLookup {
+  const newest = new Map<string, AgentEventRow>()
+  let read = 0
+  return agentId => {
+    const log = rows()
+    for (; read < log.length; read++) {
+      const row = log[read]
+      if (row?.kind === 'isolation_allocated' && row.ref !== null) newest.set(row.ref, row)
+    }
+    return targetOf(newest.get(agentId))
+  }
+}
+
+function targetOf(row: AgentEventRow | undefined): ParkTarget | undefined {
+  const meta = row?.meta
   if (meta?.strategy !== 'worktree') return undefined
   const { gitRoot, worktree, branch } = meta
   if (!gitRoot || !worktree || !branch) return undefined

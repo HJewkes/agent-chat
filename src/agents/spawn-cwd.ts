@@ -85,6 +85,18 @@ export function canonicalPath(dir: string): string {
   return parent === resolved ? resolved : path.join(canonicalPath(parent), path.basename(resolved))
 }
 
+export type PathResolver = (dir: string) => string
+
+/** Remembers each answer, so it is for one planning pass; a check made just before acting calls `canonicalPath`. */
+export function memoizedPaths(): PathResolver {
+  const answers = new Map<string, string>()
+  return dir => {
+    let answer = answers.get(dir)
+    if (answer === undefined) answers.set(dir, (answer = canonicalPath(dir)))
+    return answer
+  }
+}
+
 export const isAtOrUnder = (real: string, root: string): boolean =>
   real === root || real.startsWith(root + path.sep)
 

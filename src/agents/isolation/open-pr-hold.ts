@@ -1,6 +1,5 @@
-import type { AgentEventRow } from '../../broker/event-store.js'
 import type { AgentIdentity } from '../../protocol.js'
-import { allocatedWorktree, type ParkTarget } from './park.js'
+import type { AllocationLookup, ParkTarget } from './park.js'
 import type { ShepherdRun, ShepherdSkipPort } from './shepherd-skip.js'
 
 /**
@@ -28,10 +27,10 @@ export function heldBranches(
   agent: AgentIdentity,
   target: ParkTarget | undefined,
   roster: readonly AgentIdentity[],
-  events: readonly AgentEventRow[],
+  allocated: AllocationLookup,
 ): HeldBranch[] {
   const base = reviewedAgentName(agent.name)
-  const baseTargets = base === undefined ? [] : baseRowTargets(base, roster, events)
+  const baseTargets = base === undefined ? [] : baseRowTargets(base, roster, allocated)
   const gitRoot = target?.gitRoot ?? baseTargets[0]?.gitRoot
   const named = [`agent-chat/${agent.name}`, ...(target ? [target.branch] : [])]
   if (base !== undefined) named.push(`agent-chat/${base}`)
@@ -45,11 +44,11 @@ export function heldBranches(
 function baseRowTargets(
   base: string,
   roster: readonly AgentIdentity[],
-  events: readonly AgentEventRow[],
+  allocated: AllocationLookup,
 ): ParkTarget[] {
   return roster
     .filter(a => a.name === base)
-    .map(a => allocatedWorktree(events, a.agentId))
+    .map(a => allocated(a.agentId))
     .filter((t): t is ParkTarget => t !== undefined)
 }
 
@@ -102,10 +101,10 @@ function familyRoots(
   stems: readonly string[],
   target: ParkTarget | undefined,
   roster: readonly AgentIdentity[],
-  events: readonly AgentEventRow[],
+  allocated: AllocationLookup,
 ): string[] {
   const rows = roster.filter(a => stems.some(s => a.name === s || a.name.startsWith(`${s}-`)))
-  const targets = rows.map(a => allocatedWorktree(events, a.agentId))
+  const targets = rows.map(a => allocated(a.agentId))
   return [
     ...new Set([target, ...targets].filter((t): t is ParkTarget => t !== undefined).map(t => t.gitRoot)),
   ]
@@ -116,11 +115,11 @@ export async function familyPrHold(
   agent: AgentIdentity,
   target: ParkTarget | undefined,
   roster: readonly AgentIdentity[],
-  events: readonly AgentEventRow[],
+  allocated: AllocationLookup,
 ): Promise<string | undefined> {
   if (listOpen === undefined) return undefined
   const stems = familyStems(agent)
-  for (const gitRoot of familyRoots(stems, target, roster, events)) {
+  for (const gitRoot of familyRoots(stems, target, roster, allocated)) {
     try {
       const hit = (await listOpen(gitRoot)).find(b => stems.some(s => inFamily(b, s)))
       if (hit !== undefined) return `open PR on ${hit} (kept until merged or closed)`

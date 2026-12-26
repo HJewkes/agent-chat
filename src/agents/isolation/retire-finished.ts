@@ -2,11 +2,11 @@ import { existsSync } from 'node:fs'
 import type { AgentEventRow } from '../../broker/event-store.js'
 import { runGit, type GitRunner } from '../../git.js'
 import type { AgentIdentity, RetirePlanEntry, RetireResult } from '../../protocol.js'
-import { canonicalPath, isAtOrUnder } from '../spawn-cwd.js'
+import { canonicalPath, isAtOrUnder, memoizedPaths, type PathResolver } from '../spawn-cwd.js'
 import { homeRefusal, isHomeRepo } from './home-repo.js'
 import { familyPrHold, heldBranches, memoizeOpenPr, openPrHold, runBranches } from './open-pr-hold.js'
 import { originBranchHolding } from './origin-holds.js'
-import { allocatedWorktree, type ParkTarget } from './park.js'
+import { allocationLookup, type AllocationLookup, type ParkTarget } from './park.js'
 import { shepherdSkip, type ShepherdRun, type ShepherdSkipPort } from './shepherd-skip.js'
 import { isLive } from './sweep.js'
 
@@ -66,6 +66,13 @@ export interface FinishedRetireOutcome {
 export const SCOPE_REQUIRED =
   'name --spawner or --prefix; --finished alone would sweep every agent on the machine'
 
+/** What one planning pass reads once and shares across its agents. */
+interface PassReads {
+  roster: readonly AgentIdentity[]
+  allocated: AllocationLookup
+  resolve: PathResolver
+}
+
 interface Planned {
   agentId: string
   entry: RetirePlanEntry
@@ -108,6 +115,7 @@ async function planFinished(
 ): Promise<Planned[]> {
   const roster = port.roster()
   const events = port.events()
+  const reads: PassReads = { roster, allocated: allocationLookup(() => events), resolve: memoizedPaths() }
   const planPort = port.skip ? { ...port, skip: memoizedSkip(port.skip) } : port
   const callers = new Set([scope.caller, scope.spawner].filter((n): n is string => Boolean(n?.trim())))
   const nowMs = (port.now ?? Date.now)()
@@ -118,8 +126,7 @@ async function planFinished(
     if (retires >= cap) break
     const reason = callers.has(agent.name)
       ? `${agent.name} is the caller itself, not an agent it spawned`
-      : (port.ownership?.(agent) ??
-        (await finishedBlocker(planPort, agent, roster, events, scope.stale === true)))
+      : (port.ownership?.(agent) ?? (await finishedBlocker(planPort, agent, reads, scope.stale === true)))
     const base: Omit<RetirePlanEntry, 'action'> = { name: agent.name, ...duplicateOf(agent, roster) }
     const entry: RetirePlanEntry =
       reason === undefined ? { ...base, action: 'retire' } : { ...base, action: 'skip', reason }
@@ -167,22 +174,21 @@ function duplicateOf(
 async function finishedBlocker(
   port: FinishedRetirePort,
   agent: AgentIdentity,
-  roster: readonly AgentIdentity[],
-  events: readonly AgentEventRow[],
+  reads: PassReads,
   stale: boolean,
 ): Promise<string | undefined> {
   const byState = liveBlocker(agent, port.tracked(agent.agentId)) ?? connectedBlocker(port, agent)
   if (byState) return byState
   if (agent.origin !== 'spawned') return 'not spawned by agent-chat; retire it by name'
   if (port.parking(agent.agentId)) return 'being parked'
-  const target = allocatedWorktree(events, agent.agentId)
+  const target = reads.allocated(agent.agentId)
   if (stale && target !== undefined && existsSync(target.worktree))
     return `still holds ${target.worktree}; park it first`
-  const byAdopter = adopterBlocker(agent, target, roster)
+  const byAdopter = adopterBlocker(agent, target, reads.roster, reads.resolve)
   if (byAdopter) return byAdopter
   const byShepherd = port.skip && (await shepherdSkip(port.skip, agent, target))
   if (byShepherd) return byShepherd
-  const byOpenPr = port.skip && (await openPrBlocker(port.skip, agent, target, roster, events))
+  const byOpenPr = port.skip && (await openPrBlocker(port.skip, agent, target, reads))
   if (byOpenPr) return byOpenPr
   if (target === undefined) return undefined
   return workBlocker(target, port.git).catch(
@@ -194,10 +200,9 @@ async function openPrBlocker(
   skip: ShepherdSkipPort,
   agent: AgentIdentity,
   target: ParkTarget | undefined,
-  roster: readonly AgentIdentity[],
-  events: readonly AgentEventRow[],
+  { roster, allocated }: PassReads,
 ): Promise<string | undefined> {
-  const held = heldBranches(agent, target, roster, events)
+  const held = heldBranches(agent, target, roster, allocated)
   const roots = held.map(h => h.gitRoot)
   const runs = await skip.activeRuns().catch(() => [])
   const viaRuns = roots
@@ -205,7 +210,7 @@ async function openPrBlocker(
     .flatMap(gitRoot => runBranches(runs, agent).map(branch => ({ gitRoot, branch })))
   return (
     (await openPrHold(skip.hasOpenPr, [...held, ...viaRuns])) ??
-    (await familyPrHold(skip.openPrBranches, agent, target, roster, events))
+    (await familyPrHold(skip.openPrBranches, agent, target, roster, allocated))
   )
 }
 
@@ -249,11 +254,12 @@ export function adopterBlocker(
   agent: AgentIdentity,
   target: ParkTarget | undefined,
   roster: readonly AgentIdentity[],
+  resolve: PathResolver = canonicalPath,
 ): string | undefined {
   if (target === undefined || target.assigned) return undefined
-  const tree = canonicalPath(target.worktree)
+  const tree = resolve(target.worktree)
   const tenants = roster
-    .filter(a => a.agentId !== agent.agentId && a.cwd !== '' && isAtOrUnder(canonicalPath(a.cwd), tree))
+    .filter(a => a.agentId !== agent.agentId && a.cwd !== '' && isAtOrUnder(resolve(a.cwd), tree))
     .map(a => a.name)
   if (tenants.length === 0) return undefined
   return `${tenants.join(', ')} (not retired) still works in its worktree`
