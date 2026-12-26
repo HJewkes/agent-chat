@@ -1555,10 +1555,16 @@ when no upstream is set), commits not on the default branch when it has neither,
 be read. Commits that a live origin branch holds count as pushed: an `origin/*` tracking ref that
 contains them names the branch, and a fresh `ls-remote` head must still contain them. This covers
 a Shepherd `-s1` fixer that pushed to its parent's branch, and the retire's own release accepts
-the same proof (CC-1581). It also skips, with the reason `open PR (Shepherd wakes it)`, an agent whose branch
+the same proof (CC-1581). For a worker (a spawn row with role `worker` and an implementer, researcher,
+planner or explorer profile, and no reviewer name or role) whose tree is already gone, commits also count
+as landed when a merged PR's head contains the branch tip; the retire then keeps the branch, after reading
+its commits once more (CC-1758). It also skips, with the reason `open PR (Shepherd wakes it)`, an agent whose branch
 has an open PR that no unfinished `titan-factory shepherd status --json` row names (CC-904).
 Once a run carries the agent's branch or implementer name, the PR is registered and the agent is retired
-and parked, its branch kept (CC-950). When Shepherd or `gh` cannot be read it skips too. Each remaining agent goes through
+and parked, its branch kept (CC-950). When Shepherd or `gh` cannot be read it skips too. For a
+worker as above, `gh` finding no GitHub remote counts as no open PR once every remote URL, as configured
+and as rewritten by `insteadOf`, leads elsewhere (SSH aliases through `ssh -G`); an address, a dotless host
+or a local origin with remotes of its own does not settle it, and still skips. Each remaining agent goes through
 the same retire as `agent retire <name>`, so its
 refusals still apply; the liveness check is repeated just before each one. A failed retire
 is reported and the rest continue.
@@ -1567,7 +1573,7 @@ The seat watchdog (CC-1465) runs the same bulk retire on every pass, burndown pa
 over a broker-side stale scope: machine-wide, but only agents that exited over 24 hours ago and
 whose allocated worktree is no longer on disk. A detached agent is never in it, and one whose
 tree is still there is skipped with `still holds <tree>; park it first`. Every rule above still
-applies. One call retires at most 200, so a backlog drains over several passes; the pass prints a
+applies. One call retires at most 20, so a backlog drains over several passes; the pass prints a
 line only when it retired or failed to.
 
 `agent park` (CC-282) removes a finished agent's tree and keeps its branch. It takes an exited

@@ -1,6 +1,8 @@
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { childEnv } from '../../exec.js'
+import { runGit, type GitRunner } from '../../git.js'
+import { trackedOriginBranchesContaining } from './origin-holds.js'
 
 /**
  * CC-1064: a squash merge leaves the PR's commits nowhere on origin once the head branch is deleted, so
@@ -38,4 +40,36 @@ export const readMergedPrs: MergedPrReader = async (gitRoot, branch) => {
   const args = ['pr', 'list', '--head', branch, '--state', 'merged', '--json', fields, '--limit', '5']
   const { stdout } = await execFileAsync('gh', args, opts)
   return parseMergedPrs(stdout)
+}
+
+const OBJECT_ID = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i
+
+/**
+ * Merged PRs that may hold `head`, not yet proof that one does: those on `branch`, and those on origin
+ * branches whose tracking ref holds `head`, since a Shepherd fixer's commits merge through its parent's
+ * PR and its own branch never has one (CC-1581). A failed read or malformed sha is dropped so the rest still count.
+ */
+export async function mergedPrCandidates(
+  read: MergedPrReader,
+  { gitRoot, dir, branch, head }: { gitRoot: string; dir: string; branch: string; head: string },
+  git: GitRunner = runGit,
+): Promise<MergedPr[]> {
+  const tracked = await trackedOriginBranchesContaining(dir, head, git)
+  const branches = [branch, ...tracked.filter(b => b !== branch)]
+  const prs = await Promise.all(branches.map(b => read(gitRoot, b).catch(() => [])))
+  return prs.flat().filter(pr => OBJECT_ID.test(pr.headSha))
+}
+
+/** CC-1758: whether a merged PR's head commit contains the tip of local `branch`; a later commit is in none. */
+export async function mergedPrHoldsBranch(
+  read: MergedPrReader,
+  gitRoot: string,
+  branch: string,
+  git: GitRunner = runGit,
+): Promise<boolean> {
+  const head = await git(['rev-parse', '--verify', '--quiet', `refs/heads/${branch}^{commit}`], gitRoot)
+  if (head === null) return false
+  for (const pr of await mergedPrCandidates(read, { gitRoot, dir: gitRoot, branch, head }, git))
+    if ((await git(['merge-base', '--is-ancestor', head, pr.headSha], gitRoot)) !== null) return true
+  return false
 }
