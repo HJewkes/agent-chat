@@ -35,6 +35,7 @@ import {
 import { expandsShell, gitScripts, type ScriptSpan } from './git-scripts.js'
 import {
   findClauses,
+  findPathPrimaries,
   parallelCall,
   type FindClause,
   type ParallelCall,
@@ -115,6 +116,7 @@ import {
   mixesParenAndGuarded,
   NAME,
   parseShell,
+  REDEFINES,
   unmark,
   type SimpleCommand,
   type Substitution,
@@ -3126,7 +3128,7 @@ function plainProgramValue(word: string): EnvEvent | 'none' | undefined {
   return listsExt(unmark(value)) ? EXT_LISTED : 'none'
 }
 
-type WordRole = 'assign' | 'data' | 'removes' | 'arg'
+type WordRole = 'assign' | 'data' | 'removes' | 'findPrimary' | 'arg'
 // env's `-uNAME` and `--unset=NAME`.
 const GLUED_UNSET = /^-(?:u.|-unset=)/
 
@@ -3299,8 +3301,9 @@ function takesData(words: readonly string[]): boolean {
  * How the shell reads each word of one command. Only a prefix assignment, an assignment argument
  * of a literal `env`, and an argument of an export-like builtin written as the command word itself
  * are read as an assignment exactly once; a word under `eval` or any other wrapper may be read again.
+ * `findRedefined` says the line may give `find` another meaning, so its words keep the plain role.
  */
-function wordRoles(cmd: SimpleCommand): WordRole[] {
+function wordRoles(cmd: SimpleCommand, findRedefined: boolean): WordRole[] {
   const { marked } = cmd
   const roles: WordRole[] = marked.map(() => 'arg')
   let i = 0
@@ -3310,6 +3313,8 @@ function wordRoles(cmd: SimpleCommand): WordRole[] {
   if (head === 'env') envRoles(marked, i + 1, roles)
   else if (head === 'unset') roles.fill('removes', i)
   else if (head !== undefined && ENV_DECL.has(head)) roles.fill('assign', i + 1)
+  else if (head === 'find' && !findRedefined)
+    for (const at of findPathPrimaries(marked, i + 1)) roles[at] = 'findPrimary'
   const unwrapped = unwrap(marked)
   const data = 'words' in unwrapped && takesData(unwrapped.words)
   if (data && marked.slice(-unwrapped.words.length).join('\0') === unwrapped.words.join('\0'))
@@ -3328,6 +3333,8 @@ function envEvent(word: string, role: WordRole): EnvEvent | undefined {
   const text = unmark(word)
   // Unsetting a program var only drops a command; unsetting the protocol list lifts the one agent-chat pins.
   if (role === 'removes') return namesProtocolEnv(text) ? EXT_ON : undefined
+  // find's `-path` ends in the name of zsh's `path` but names no variable (CC-1761).
+  if (role === 'findPrimary') return undefined
   if (role === 'data') return liveExpandsProgramEnv(word) ? nameEvent(text, true) : undefined
   const trust = trustOn(text)
   if (trust !== undefined) return trust
@@ -3392,8 +3399,8 @@ function unwrappedEnvUse(cmd: SimpleCommand, roles: readonly WordRole[]): EnvUse
 }
 
 /** Every program-env event on one command, read from the words as written and from the unwrapped command. */
-function envUse(cmd: SimpleCommand): EnvUse {
-  const roles = wordRoles(cmd)
+function envUse(cmd: SimpleCommand, findRedefined: boolean): EnvUse {
+  const roles = wordRoles(cmd, findRedefined)
   const written = writtenEnvUse(cmd, roles)
   const unwrapped = unwrappedEnvUse(cmd, roles)
   const body = functionBody(cmd.marked)
@@ -3419,7 +3426,8 @@ function checkProgramEnvLine(
   scope: Scope,
   depth: number,
 ): string | DeferredEnv | undefined {
-  const uses = parseShell(command).map(envUse)
+  const findRedefined = REDEFINES.test(scope.said)
+  const uses = parseShell(command).map(cmd => envUse(cmd, findRedefined))
   const events = resolveHome(
     uses.flatMap(use => use.events),
     scope,
