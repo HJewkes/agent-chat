@@ -125,6 +125,16 @@ describe('held-relay reads', () => {
     expect(holds.get('seat-park')).toBe('parked')
   })
 
+  // Catches: the relay reading a working successor as parked after the broker released it.
+  it('finds a park successor free once it messages a peer, as the broker does', () => {
+    seed([
+      { ts: at(20), kind: 'message', actor: 'seat-park', target: 'peer-one', msgId: 'w1', body: 'On it' },
+    ])
+
+    expect(readHolds(db, [], at(19)).holds.get('seat-park')).toBe('parked')
+    expect(readHolds(db, [], at(30)).holds.get('seat-park')).toBeUndefined()
+  })
+
   it('lists the waiting message, but not one the recipient answered after it arrived', () => {
     const { holds } = readHolds(db, [], at(30))
 

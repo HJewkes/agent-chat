@@ -86,18 +86,29 @@ function teleportInto(name: string, reason: string): Wire {
   return join(name, { agentId: successorId })
 }
 
-beforeEach(() => {
-  vi.useFakeTimers({ toFake: ['Date'] })
-  vi.setSystemTime(T0)
-  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ac-push-hold-'))
-  process.env.AGENT_CHAT_HOME = dir
-  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ seatStewards: { [SEAT]: STEWARD } }))
+function startBroker(): void {
   core = new BrokerCore((conn, message) => void conn.write(JSON.stringify({ t: 'deliver', message })), {
     events: new EventLog(path.join(dir, 'events.db')),
     registry: new Registry<Conn>(),
     isSeat: name => [SEAT, STEWARD].includes(name),
   })
   server = new SocketServer(core)
+}
+
+/** The log survives and every socket drops, so each session has to register again. */
+function restartBroker(): void {
+  server.close()
+  core.close()
+  startBroker()
+}
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['Date'] })
+  vi.setSystemTime(T0)
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ac-push-hold-'))
+  process.env.AGENT_CHAT_HOME = dir
+  fs.writeFileSync(path.join(dir, 'config.json'), JSON.stringify({ seatStewards: { [SEAT]: STEWARD } }))
+  startBroker()
 })
 
 afterEach(() => {
@@ -172,6 +183,66 @@ describe('pushes to a retired or parked agent', () => {
 
     expect(before).toMatchObject({ ok: true, held: true })
     expect(pushed(successor).map(m => m.text)).toEqual(['Any news?', 'Go ahead', 'Ready for review'])
+  })
+
+  // Catches: a successor the owner put to work in its pane, which no event row records, staying held.
+  it("releases a park teleport's successor once it spawns a worker, and pushes what was held", () => {
+    const successor = teleportInto(AGENT, 'park')
+    const peer = join('peer')
+    send(peer, AGENT, 'Sent while it waited')
+
+    core.append({ kind: 'agent_spawned', actor: AGENT, target: 'worker', body: '' })
+
+    expect(pushed(successor).map(m => m.text)).toEqual(['Sent while it waited'])
+    expect(send(peer, AGENT, 'Status: DONE').results?.[0]?.status).toBe('delivered')
+    expect(pushed(successor).map(m => m.text)).toEqual(['Sent while it waited', 'Status: DONE'])
+  })
+
+  // Catches: the same wake lost for a successor that messages a peer rather than spawning one.
+  it("releases a park teleport's successor once it messages a peer", () => {
+    const successor = teleportInto(AGENT, 'park')
+    const peer = join('peer')
+
+    send(successor, 'peer', 'Can you take a look?')
+
+    expect(send(peer, AGENT, 'Done').results?.[0]?.status).toBe('delivered')
+    expect(pushed(successor).map(m => m.text)).toEqual(['Done'])
+  })
+
+  // Catches: counting peer work only since the latest attach, so a re-register parks a working successor again.
+  it("keeps a park teleport's successor released after a broker restart and re-register", () => {
+    const agentId = agentIdOf(teleportInto(AGENT, 'park'))
+    vi.setSystemTime(T0 + MINUTE)
+    core.append({ kind: 'agent_spawned', actor: AGENT, target: 'worker', body: '' })
+    vi.setSystemTime(T0 + 2 * MINUTE)
+    restartBroker()
+    const successor = join(AGENT, { agentId })
+
+    expect(send(join('worker'), AGENT, 'Status: DONE').results?.[0]?.status).toBe('delivered')
+    expect(pushed(successor).map(m => m.text)).toEqual(['Status: DONE'])
+  })
+
+  // Catches: a re-register itself ending the wait on the human.
+  it("keeps a park teleport's idle successor held after a broker restart and re-register", () => {
+    const agentId = agentIdOf(teleportInto(AGENT, 'park'))
+    vi.setSystemTime(T0 + MINUTE)
+    restartBroker()
+    const successor = join(AGENT, { agentId })
+
+    expect(send(join('peer'), AGENT, 'Any news?').results?.[0]?.status).toBe('held')
+    expect(pushed(successor)).toEqual([])
+  })
+
+  // Catches: the teleport's own spawn row, or a word to the human, ending the wait on the human.
+  it("keeps a park teleport's successor held after its spawn row and a message to the human", () => {
+    const successor = teleportInto(AGENT, 'park')
+    const peer = join('peer')
+    const self = { actor: AGENT, target: AGENT, body: '' }
+    core.append({ kind: 'agent_spawned', ...self })
+    core.append({ kind: 'message', ...self, target: 'human' })
+
+    expect(send(peer, AGENT, 'Still waiting?').results?.[0]?.status).toBe('held')
+    expect(pushed(successor)).toEqual([])
   })
 
   // Catches: holding every teleport successor, not only one that parked.

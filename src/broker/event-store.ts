@@ -18,6 +18,12 @@ export const OWNER_CONTACT_SQL = `(kind IN ('answer', 'decided')
   OR (kind = 'message' AND actor = ? AND json_extract(meta, '$.source') IS NULL))`
 
 /**
+ * Which event rows show their actor started work with a peer; its own spawn row and a word to
+ * the human do not. Every reader of this rule binds the single `?` to `HUMAN`.
+ */
+export const PEER_WORK_SQL = `(kind IN ('agent_spawned', 'message') AND target NOT IN (actor, ?))`
+
+/**
  * The storage seam. Everything downstream of the broker depends on this
  * interface, never on the sqlite-backed `EventLog` that implements it today —
  * so re-hosting the log behind a service is a matter of adding a second
@@ -143,6 +149,9 @@ export interface EventStore {
 
   /** Whether the human, or the decider for it, answered or wrote to `name` at or after `since` (CC-1552). */
   humanContactSince(name: string, since: number): boolean
+
+  /** Whether `name` spawned an agent or wrote to a peer at or after `since`, so it expects replies. */
+  startedPeerWorkSince(name: string, since: number): boolean
 
   /**
    * Where `name` went dark: its unanswered `deregistered` row or, if an older register was never
