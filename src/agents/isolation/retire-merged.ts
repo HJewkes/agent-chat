@@ -1,9 +1,10 @@
 import type { AgentEventRow } from '../../broker/event-store.js'
 import type { AgentIdentity } from '../../protocol.js'
+import { memoizedPaths, type PathResolver } from '../spawn-cwd.js'
 import { reportPr } from '../seats/retire-outcome.js'
 import type { MergedPr } from './merged-pr.js'
 import { heldBranches, openPrHold } from './open-pr-hold.js'
-import { allocatedWorktree, type ParkTarget } from './park.js'
+import { allocationLookup, type AllocationLookup, type ParkTarget } from './park.js'
 import type { PrState, PrStateReader } from './pr-state.js'
 import { parkable } from './retire-at-report.js'
 import {
@@ -22,6 +23,12 @@ import { occupantOf } from './sweep.js'
  * do: a kept agent costs a later pass, a wrong retire costs work. Park keeps the branch and refuses
  * unpushed work, with the PR's head as backing because a merge may have deleted its branch on origin.
  */
+
+/** One pass's port, with path and allocation answers its checks share; park and retire make their own. */
+interface PassPort extends MergedRetirePort {
+  allocated: AllocationLookup
+  resolve: PathResolver
+}
 
 type Outcome = { ok: boolean; reason?: string }
 
@@ -86,25 +93,30 @@ export function passPrReads(read: PrStateReader, clock: () => number = Date.now)
 /** One sweep; retires one at a time, and one failure never stops the rest. An open PR reports nothing. */
 export async function retireMerged(port: MergedRetirePort): Promise<MergedRetireResult[]> {
   const results: MergedRetireResult[] = []
-  const skip = memoizedSkip(port.skip)
+  const pass: PassPort = {
+    ...port,
+    skip: memoizedSkip(port.skip),
+    allocated: allocationLookup(() => port.events()),
+    resolve: memoizedPaths(),
+  }
   for (const agent of port.roster().filter(isCandidate)) {
     const pr = reportPr(port.lastReport(agent) ?? '')
     const state = pr === null ? undefined : await port.readPr(pr)
     if (pr === null || state === undefined || state.state === 'OPEN') continue
-    results.push(await retireOne({ ...port, skip }, agent, pr, state.head))
+    results.push(await retireOne(pass, agent, pr, state.head))
   }
   return results
 }
 
 async function retireOne(
-  port: MergedRetirePort,
+  port: PassPort,
   agent: AgentIdentity,
   pr: string,
   head: MergedPr,
 ): Promise<MergedRetireResult> {
   const kept = (reason: string): MergedRetireResult => ({ action: 'kept', name: agent.name, pr, reason })
   try {
-    const target = allocatedWorktree(port.events(), agent.agentId)
+    const target = port.allocated(agent.agentId)
     const blocked = stateBlocker(port, agent) ?? treeBlocker(port, agent, target)
     const held = blocked ?? (await prBlocker(port, agent, target))
     if (held) return kept(held)
@@ -128,26 +140,26 @@ function stateBlocker(port: MergedRetirePort, agent: AgentIdentity): string | un
 
 /** A reviewer holds no tree of its own, so its cwd is the tree a live fix round may be standing in. */
 function treeBlocker(
-  port: MergedRetirePort,
+  port: PassPort,
   agent: AgentIdentity,
   target: ParkTarget | undefined,
 ): string | undefined {
   const roster = port.roster()
   const tree = target?.worktree ?? agent.cwd
-  const occupant = tree === '' ? undefined : occupantOf(tree, roster)
+  const occupant = tree === '' ? undefined : occupantOf(tree, roster, port.resolve)
   if (occupant) return `${occupant.name} is ${occupant.state} in ${tree}`
-  return adopterBlocker(agent, target, roster) ?? (target && port.treeHold(target.worktree))
+  return adopterBlocker(agent, target, roster, port.resolve) ?? (target && port.treeHold(target.worktree))
 }
 
 /** The reported PR being done says nothing of a later one on the branch, or of a Shepherd reviewer's re-ask. */
 async function prBlocker(
-  port: MergedRetirePort,
+  port: PassPort,
   agent: AgentIdentity,
   target: ParkTarget | undefined,
 ): Promise<string | undefined> {
   const byShepherd = await shepherdSkip(port.skip, agent, target)
   if (byShepherd) return byShepherd
-  return openPrHold(port.skip.hasOpenPr, heldBranches(agent, target, port.roster(), port.events()))
+  return openPrHold(port.skip.hasOpenPr, heldBranches(agent, target, port.roster(), port.allocated))
 }
 
 /** Runs `pass` on an unref'd interval, never two at once. Returns its cancel. */

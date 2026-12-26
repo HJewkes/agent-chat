@@ -8,7 +8,7 @@ import {
 } from '@titan-design/worktree'
 import { agentsDir } from '../../paths.js'
 import { stoppedAt } from '../identity.js'
-import { canonicalPath, isAtOrUnder } from '../spawn-cwd.js'
+import { canonicalPath, isAtOrUnder, type PathResolver } from '../spawn-cwd.js'
 import { readRuntimeState, runtimeStatePath } from '../launch-files.js'
 import { BRANCH_PREFIX, describeRefusal, inspectForRelease, worktreeStrategy } from './worktree.js'
 import type { Allocation } from './index.js'
@@ -100,9 +100,13 @@ export async function agentWorktreesIn(
 export const isLive = (state: string): boolean => state === 'live' || state === 'spawning'
 
 /** A live agent whose cwd is the tree or anywhere inside it, whatever its name or branch (CC-277). */
-export function occupantOf(worktree: string, roster: readonly AgentIdentity[]): AgentIdentity | undefined {
-  const tree = canonicalPath(worktree)
-  return roster.find(agent => isLive(agent.state) && agent.cwd && isAtOrUnder(canonicalPath(agent.cwd), tree))
+export function occupantOf(
+  worktree: string,
+  roster: readonly AgentIdentity[],
+  resolve: PathResolver = canonicalPath,
+): AgentIdentity | undefined {
+  const tree = resolve(worktree)
+  return roster.find(agent => isLive(agent.state) && agent.cwd && isAtOrUnder(resolve(agent.cwd), tree))
 }
 
 export interface SweepOptions {
