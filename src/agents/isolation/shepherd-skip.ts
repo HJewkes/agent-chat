@@ -4,7 +4,9 @@ import { promisify } from 'node:util'
 import { SHEPHERD_BIN, SHEPHERD_STATUS_ARGS } from '../../shepherd-client.js'
 import { childEnv, describeExecFailure } from '../../exec.js'
 import type { AgentIdentity } from '../../protocol.js'
+import { readMergedPrs, type MergedPrReader } from './merged-pr.js'
 import type { ParkTarget } from './park.js'
+import { execRead, ghRead, NoPrHostError, type Exec } from './pr-host.js'
 
 /**
  * CC-904: a finished agent whose branch has an open PR that no Shepherd run has taken is
@@ -33,6 +35,8 @@ export interface ShepherdSkipPort {
   hasOpenPr(gitRoot: string, branch: string): Promise<boolean>
   /** CC-1499: head branches of every open PR in the repo, to catch a renamed (-v2) branch; rejects when unreadable. */
   openPrBranches?(gitRoot: string): Promise<string[]>
+  /** CC-1758: merged PRs on a branch, as proof its commits landed; absent, none is ever accepted. */
+  mergedPrs?: MergedPrReader
 }
 
 const firstLine = (err: unknown): string => String((err as Error).message ?? err).split('\n')[0] ?? ''
@@ -151,32 +155,49 @@ export async function readActiveRuns({
   }
 }
 
-/** A repo with no origin has nowhere to hold a PR; otherwise `gh` answers, and its failure rejects. */
-async function readOpenPr(gitRoot: string, branch: string): Promise<boolean> {
-  const opts = { cwd: gitRoot, env: childEnv(), encoding: 'utf8' as const, timeout: READ_TIMEOUT_MS }
-  const remote = await execFileAsync('git', ['remote', 'get-url', 'origin'], opts).catch(() => null)
-  if (remote === null) return false
-  const args = ['pr', 'list', '--head', branch, '--state', 'open', '--json', 'number', '--limit', '1']
-  const { stdout } = await execFileAsync('gh', args, opts)
-  const prs: unknown = JSON.parse(stdout)
-  if (!Array.isArray(prs)) throw new Error('gh pr list did not answer a JSON array')
-  return prs.length > 0
+/**
+ * The `gh` reads. A repo with no origin has nowhere to hold a PR; otherwise `gh` answers, and its
+ * failure rejects, as NoPrHostError when no remote is on GitHub (CC-1758).
+ */
+export function openPrReads(
+  exec: Exec = execRead,
+): Required<Pick<ShepherdSkipPort, 'hasOpenPr' | 'openPrBranches'>> {
+  const list = async (gitRoot: string, args: readonly string[]): Promise<unknown[]> => {
+    const origin = await exec('git', ['remote', 'get-url', 'origin'], gitRoot).catch(() => null)
+    if (origin === null) return []
+    const prs: unknown = JSON.parse(await ghRead(exec, ['pr', 'list', '--state', 'open', ...args], gitRoot))
+    if (!Array.isArray(prs)) throw new Error('gh pr list did not answer a JSON array')
+    return prs
+  }
+  return {
+    hasOpenPr: async (gitRoot, branch) =>
+      (await list(gitRoot, ['--head', branch, '--json', 'number', '--limit', '1'])).length > 0,
+    openPrBranches: async gitRoot =>
+      (await list(gitRoot, ['--json', 'headRefName', '--limit', '500']))
+        .map(pr => text((pr as Record<string, unknown>).headRefName))
+        .filter((b): b is string => !!b),
+  }
 }
 
-async function readOpenPrBranches(gitRoot: string): Promise<string[]> {
-  const opts = { cwd: gitRoot, env: childEnv(), encoding: 'utf8' as const, timeout: READ_TIMEOUT_MS }
-  const remote = await execFileAsync('git', ['remote', 'get-url', 'origin'], opts).catch(() => null)
-  if (remote === null) return []
-  const args = ['pr', 'list', '--state', 'open', '--json', 'headRefName', '--limit', '500']
-  const { stdout } = await execFileAsync('gh', args, opts)
-  const prs: unknown = JSON.parse(stdout)
-  if (!Array.isArray(prs)) throw new Error('gh pr list did not answer a JSON array')
-  return prs.map(pr => text((pr as Record<string, unknown>).headRefName)).filter((b): b is string => !!b)
+/** `skip` with "no remote is on GitHub" read as "no open PR"; every other failure still rejects. */
+export function withoutPrHost(skip: ShepherdSkipPort): ShepherdSkipPort {
+  const orNone =
+    <T>(none: T) =>
+    (err: unknown): T => {
+      if (err instanceof NoPrHostError) return none
+      throw err
+    }
+  const { openPrBranches } = skip
+  return {
+    ...skip,
+    hasOpenPr: (root, branch) => skip.hasOpenPr(root, branch).catch(orNone(false)),
+    ...(openPrBranches && { openPrBranches: root => openPrBranches(root).catch(orNone<string[]>([])) }),
+  }
 }
 
 /** The broker's production reads; tests pass a fake. */
 export const cliShepherdSkipPort: ShepherdSkipPort = {
   activeRuns: () => readActiveRuns(),
-  hasOpenPr: readOpenPr,
-  openPrBranches: readOpenPrBranches,
+  ...openPrReads(),
+  mergedPrs: readMergedPrs,
 }

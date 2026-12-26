@@ -4509,7 +4509,8 @@ export class Supervisor implements TeleportHost {
       current: (agentId: string) => this.core.agents.get(agentId),
       presence: (agent: AgentIdentity) => this.namePresence(agent),
       ownership: (agent: AgentIdentity) => this.checkOwnership(agent, claim, 'retire'),
-      retire: (agentId: string) => this.retireById(agentId, req.caller, {}, claim),
+      role: (agent: AgentIdentity) => this.core.agents.spawnMeta(agent.agentId).role,
+      retire: (agentId, release) => this.retireById(agentId, req.caller, release, claim),
       now: () => Date.now(),
       ...(this.shepherdSkip === undefined ? {} : { skip: this.shepherdSkip }),
     }

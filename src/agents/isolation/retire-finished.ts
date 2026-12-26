@@ -3,11 +3,20 @@ import type { AgentEventRow } from '../../broker/event-store.js'
 import { runGit, type GitRunner } from '../../git.js'
 import type { AgentIdentity, RetirePlanEntry, RetireResult } from '../../protocol.js'
 import { canonicalPath, isAtOrUnder, memoizedPaths, type PathResolver } from '../spawn-cwd.js'
+import { isReviewerSpawn, isReviewerTreeName } from '../reviewer-tree.js'
 import { homeRefusal, isHomeRepo } from './home-repo.js'
-import { familyPrHold, heldBranches, memoizeOpenPr, openPrHold, runBranches } from './open-pr-hold.js'
+import { mergedPrHoldsBranch, type MergedPrReader } from './merged-pr.js'
+import {
+  familyPrHold,
+  heldBranches,
+  memoizeOpenPr,
+  openPrHold,
+  reviewedAgentName,
+  runBranches,
+} from './open-pr-hold.js'
 import { originBranchHolding } from './origin-holds.js'
 import { allocationLookup, type AllocationLookup, type ParkTarget } from './park.js'
-import { shepherdSkip, type ShepherdRun, type ShepherdSkipPort } from './shepherd-skip.js'
+import { shepherdSkip, withoutPrHost, type ShepherdRun, type ShepherdSkipPort } from './shepherd-skip.js'
 import { isLive } from './sweep.js'
 
 /**
@@ -29,8 +38,8 @@ export interface RetireScope {
 
 export const STALE_AFTER_MS = 24 * 60 * 60 * 1000
 
-/** One call's retires, so a backlog drains over passes instead of one long burst under the write lock. */
-export const STALE_RETIRE_CAP = 200
+/** One call's retires: each starts a whole-transcript spend read that nothing waits for, so a bigger burst overlaps them. */
+export const STALE_RETIRE_CAP = 20
 
 /** CC-408: who holds a name's live connection, relative to one row. */
 export type NamePresence = 'self' | 'other' | 'none'
@@ -47,8 +56,10 @@ export interface FinishedRetirePort {
   presence(agent: AgentIdentity): NamePresence
   /** CC-1138: why the caller may not retire this agent, keyed on its spawn row's parent id; undefined when it may. */
   ownership?(agent: AgentIdentity): string | undefined
+  /** CC-1758: the role its spawn row recorded, never one resolved from today's profiles. */
+  role?(agent: AgentIdentity): string | undefined
   /** CC-408: by id, so a stale row never resolves to the newest holder of its name. */
-  retire(agentId: string): Promise<{ ok: boolean; reason?: string }>
+  retire(agentId: string, release?: { keepBranch: boolean }): Promise<{ ok: boolean; reason?: string }>
   git?: GitRunner
   /** CC-904: the open-PR and Shepherd reads; the broker always passes them. */
   skip?: ShepherdSkipPort
@@ -76,6 +87,25 @@ interface PassReads {
 interface Planned {
   agentId: string
   entry: RetirePlanEntry
+  /** Set when the tree was already gone at the plan, so the retire keeps the branch and rechecks its commits. */
+  parked?: ParkTarget
+}
+
+const WORKER_PROFILE_TOKENS = new Set(['implementer', 'researcher', 'planner', 'explorer'])
+
+/**
+ * CC-1758: who the wider rules apply to. An allowlist, so a reviewer, a coordinator or a row that does
+ * not say what it is keeps every rule it had before.
+ */
+export function isPlainWorker(port: Pick<FinishedRetirePort, 'role'>, agent: AgentIdentity): boolean {
+  const { name, profile, workRole = '' } = agent
+  if (agent.origin !== 'spawned' || port.role?.(agent) !== 'worker') return false
+  if (isReviewerSpawn(profile, name) || workRole.includes('review')) return false
+  if ([name, profile].some(isReviewerTreeName) || reviewedAgentName(name) !== undefined) return false
+  return profile
+    .toLowerCase()
+    .split(/[^a-z0-9]+/)
+    .some(token => WORKER_PROFILE_TOKENS.has(token))
 }
 
 /** Plan every in-scope agent, then retire the planned ones one at a time; one failure never stops the rest. */
@@ -90,8 +120,7 @@ export async function retireFinished(
   const plan = planned.map(p => p.entry)
   if (req.dryRun === true) return { ok: true, plan, results: [] }
   const results: RetireResult[] = []
-  for (const { agentId, entry } of planned)
-    if (entry.action === 'retire') results.push(await retireOne(port, agentId, entry.name))
+  for (const item of planned) if (item.entry.action === 'retire') results.push(await retireOne(port, item))
   return { ok: results.every(r => r.ok), plan, results }
 }
 
@@ -131,10 +160,20 @@ async function planFinished(
     const entry: RetirePlanEntry =
       reason === undefined ? { ...base, action: 'retire' } : { ...base, action: 'skip', reason }
     if (reason === undefined) retires++
-    planned.push({ agentId: agent.agentId, entry })
+    const parked = parkedTarget(planPort, agent, reads.allocated(agent.agentId))
+    planned.push({ agentId: agent.agentId, entry, ...(parked && { parked }) })
   }
   return planned
 }
+
+const parkedTarget = (
+  port: FinishedRetirePort,
+  agent: AgentIdentity,
+  target: ParkTarget | undefined,
+): ParkTarget | undefined =>
+  target && !target.assigned && !existsSync(target.worktree) && isPlainWorker(port, agent)
+    ? target
+    : undefined
 
 /** Only `exited`: a detached agent may be resumed in place, and a row with no exit time has no age. */
 const staleExit = (agent: AgentIdentity, nowMs: number): boolean =>
@@ -148,6 +187,7 @@ export function memoizedSkip(skip: ShepherdSkipPort): ShepherdSkipPort {
     activeRuns: () => (runs ??= skip.activeRuns()),
     hasOpenPr: memoizeOpenPr((root, b) => skip.hasOpenPr(root, b)),
     ...(skip.openPrBranches === undefined ? {} : { openPrBranches: memoizeBranches(skip.openPrBranches) }),
+    ...(skip.mergedPrs === undefined ? {} : { mergedPrs: skip.mergedPrs }),
   }
 }
 
@@ -186,15 +226,29 @@ async function finishedBlocker(
     return `still holds ${target.worktree}; park it first`
   const byAdopter = adopterBlocker(agent, target, reads.roster, reads.resolve)
   if (byAdopter) return byAdopter
-  const byShepherd = port.skip && (await shepherdSkip(port.skip, agent, target))
-  if (byShepherd) return byShepherd
-  const byOpenPr = port.skip && (await openPrBlocker(port.skip, agent, target, reads))
-  if (byOpenPr) return byOpenPr
-  if (target === undefined) return undefined
-  return workBlocker(target, port.git).catch(
+  const plain = isPlainWorker(port, agent)
+  const byPr =
+    port.skip && (await prBlocker(plain ? withoutPrHost(port.skip) : port.skip, agent, target, reads))
+  if (byPr) return byPr
+  return target && readWorkBlocker(port, target, plain ? port.skip?.mergedPrs : undefined)
+}
+
+const readWorkBlocker = (
+  port: FinishedRetirePort,
+  target: ParkTarget,
+  mergedPrs: MergedPrReader | undefined,
+): Promise<string | undefined> =>
+  workBlocker(target, port.git, mergedPrs).catch(
     (err: Error) => `could not read ${target.worktree}: ${err.message}`,
   )
-}
+
+const prBlocker = async (
+  skip: ShepherdSkipPort,
+  agent: AgentIdentity,
+  target: ParkTarget | undefined,
+  reads: PassReads,
+): Promise<string | undefined> =>
+  (await shepherdSkip(skip, agent, target)) ?? (await openPrBlocker(skip, agent, target, reads))
 
 async function openPrBlocker(
   skip: ShepherdSkipPort,
@@ -215,13 +269,19 @@ async function openPrBlocker(
 }
 
 /** The git checks await, so the agent may have been resumed meanwhile; check again right before retiring. */
-async function retireOne(port: FinishedRetirePort, agentId: string, name: string): Promise<RetireResult> {
+async function retireOne(
+  port: FinishedRetirePort,
+  { agentId, entry: { name }, parked }: Planned,
+): Promise<RetireResult> {
+  // A branch-keeping release looks at no commits, so the look it would have taken happens here, unmemoized.
+  const held = parked && (await readWorkBlocker(port, parked, port.skip?.mergedPrs))
+  if (held) return { name, ok: false, reason: held }
   const now = port.current(agentId)
   if (now?.name !== name) return { name, ok: false, reason: 'no longer the agent the plan named' }
   const late = liveBlocker(now, port.tracked(agentId)) ?? connectedBlocker(port, now)
   if (late) return { name, ok: false, reason: `became ${late} after the plan` }
   try {
-    const res = await port.retire(agentId)
+    const res = await port.retire(agentId, { keepBranch: parked !== undefined })
     return { name, ok: res.ok, ...(res.reason === undefined ? {} : { reason: res.reason }) }
   } catch (err) {
     return { name, ok: false, reason: (err as Error).message }
@@ -265,8 +325,15 @@ export function adopterBlocker(
   return `${tenants.join(', ')} (not retired) still works in its worktree`
 }
 
-/** Uncommitted or unpushed work in the agent's tree, or in its branch when the tree is gone. */
-export async function workBlocker(target: ParkTarget, git: GitRunner = runGit): Promise<string | undefined> {
+/**
+ * Uncommitted or unpushed work in the agent's tree, or in its branch when the tree is gone. CC-1758: a gone
+ * tree's branch also passes when a merged PR holds its tip, as after a squash merge that deleted it on origin.
+ */
+export async function workBlocker(
+  target: ParkTarget,
+  git: GitRunner = runGit,
+  mergedPrs?: MergedPrReader,
+): Promise<string | undefined> {
   if (existsSync(target.worktree))
     return (await uncommitted(target.worktree, git)) ?? (await unpushed(target.worktree, 'HEAD', git))
   if (!existsSync(target.gitRoot)) return `neither ${target.worktree} nor ${target.gitRoot} is on disk`
@@ -275,7 +342,9 @@ export async function workBlocker(target: ParkTarget, git: GitRunner = runGit): 
     target.gitRoot,
   )
   if (branch === null) return undefined
-  return unpushed(target.gitRoot, target.branch, git)
+  const held = await unpushed(target.gitRoot, target.branch, git)
+  if (held === undefined || mergedPrs === undefined) return held
+  return (await mergedPrHoldsBranch(mergedPrs, target.gitRoot, target.branch, git)) ? undefined : held
 }
 
 /** `-uall` so `status.showUntrackedFiles=no` cannot hide an untracked file. */
