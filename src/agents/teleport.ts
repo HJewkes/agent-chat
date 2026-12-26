@@ -35,7 +35,7 @@ import {
 import type { Allocation } from './isolation/index.js'
 import { recordedRole } from './profiles.js'
 import { seatSurfaceFor } from './seats/charter.js'
-import { teleportConfig } from './teleport-config.js'
+import { teleportConfig, type TeleportConfig } from './teleport-config.js'
 import { shepherdRowsAsync } from '../shepherd-client.js'
 import { latestTeleportSection } from './seats/boot-read.js'
 import { defaultAutonomyRoot } from './seats/io.js'
@@ -349,7 +349,10 @@ export function refused(
   return { ok: false, reason }
 }
 
-type Route = ({ ok: true; cwd?: string } & Destination) | { ok: false; reason: string }
+/** A destination, with the workspace a return leg goes back to when its landing dir is missing here (CC-1646). */
+type Routed = Destination & { cwd?: string }
+
+type Route = ({ ok: true } & Routed) | { ok: false; reason: string }
 
 /** CC-951: fail closed on a path a launcher would otherwise be handed unchecked. */
 const launchPathsBlocker = (cwd: string, configDir: string | undefined): string | undefined =>
@@ -560,6 +563,38 @@ interface PendingMove {
   cwd: string
 }
 
+type Refusal = { ok: false; reason: string }
+
+/** The identity, destination and account move `begin` settles first. */
+interface Placed {
+  identity: AgentIdentity
+  configDir: string | undefined
+  route: Routed
+  move: PendingMove | undefined
+}
+
+/** What `begin` knows once every refusal it can make has passed. */
+interface Cleared {
+  identity: AgentIdentity
+  route: Routed
+  move: PendingMove | undefined
+  config: TeleportConfig
+  remote: boolean
+  worker: boolean
+  /** CC-1646: the cwd the successor runs in, when it is not the predecessor's. */
+  landed: string | undefined
+  /** CC-894: the account a `least-used` seat's successor starts on. */
+  leastUsed: SuccessorAccount | undefined
+}
+
+/** What the handoff write hands the pending entry. */
+interface Started {
+  descendantId: string
+  handoffId: number
+  restated: string[]
+  read: ArgvReader
+}
+
 /** CC-892: the account a successor resumes on, and the one it left when the move went through. */
 interface ResumeOn {
   target: AccountTarget
@@ -681,8 +716,39 @@ export class Teleport {
   }
 
   private async begin(req: TeleportRequest, restated: string[]): Promise<TeleportOutcome> {
-    const { subject } = req
+    const cleared = await this.clearFor(req)
+    if ('reason' in cleared) return cleared
+    const entry = this.enter(req, restated, cleared)
+    return this.commit(entry, cleared)
+  }
 
+  /** Every refusal `begin` makes, in order, before the handoff is written. */
+  private async clearFor(req: TeleportRequest): Promise<Cleared | Refusal> {
+    const { subject } = req
+    const placed = this.placeFor(req)
+    if ('reason' in placed) return placed
+    const { identity, configDir, route, move } = placed
+    const remote = onAnotherHost(subject)
+    const leastUsed =
+      move === undefined && !remote && route.site !== 'launcher'
+        ? this.leastUsedSuccessor(subject.name, configDir)
+        : undefined
+    const config = this.configFor(req, identity, route)
+    if ('reason' in config) return config
+    const landing = await this.landingFor(subject, route, config.surface, leastUsed?.dir ?? configDir)
+    if ('reason' in landing) return landing
+    const worker = recordedRole(this.core.agents.spawnMeta(subject.agentId)) === 'worker'
+    if (worker && req.remoteControl === true)
+      return refused(
+        subject,
+        'config',
+        `${subject.name} is a worker, so its successor cannot run with Remote Control; only a coordinator may`,
+      )
+    return { identity, route, move, config, remote, worker, landed: landing.landed, leastUsed }
+  }
+
+  private placeFor(req: TeleportRequest): Placed | Refusal {
+    const { subject } = req
     const identity = this.core.agents.get(subject.agentId)
     if (!identity) return refused(subject, 'identity', `no durable identity for ${subject.agentId}`)
     const { configDir } = this.configDirOf(subject)
@@ -692,12 +758,15 @@ export class Teleport {
     if (!route.ok) return refused(subject, 'route', `${route.reason}. ${subject.name} was not ended.`)
     const move = req.account === undefined ? undefined : this.accountMove(req, route, req.account)
     if (move !== undefined && 'reason' in move) return refused(subject, 'account', move.reason)
+    return { identity, configDir, route, move }
+  }
 
-    const remote = onAnotherHost(subject)
-    const leastUsed =
-      move === undefined && !remote && route.site !== 'launcher'
-        ? this.leastUsedSuccessor(subject.name, configDir)
-        : undefined
+  private configFor(
+    req: TeleportRequest,
+    identity: AgentIdentity,
+    route: Destination,
+  ): TeleportConfig | Refusal {
+    const { subject } = req
     const config = teleportConfig({
       identity,
       subject,
@@ -708,28 +777,57 @@ export class Teleport {
       // Who asked, as resume records its requester: the human on an account move, else the session itself.
       loadProfile: name => this.host.loadProfile(name, req.account?.by ?? subject.name),
     })
-    if ('error' in config) return refused(subject, 'config', config.error)
-    const placed = await this.blockerAt(route, config.surface, {
-      cwd: route.cwd ?? subject.cwd,
-      configDir: leastUsed?.dir ?? configDir,
-    })
+    return 'error' in config ? refused(subject, 'config', config.error) : config
+  }
+
+  /** Asks the destination whether it can run the successor, and where it would land there. */
+  private async landingFor(
+    subject: TeleportSubject,
+    route: Routed,
+    surface: SurfaceName,
+    configDir: string | undefined,
+  ): Promise<{ landed: string | undefined } | Refusal> {
+    const placed = await this.blockerAt(route, surface, { cwd: route.cwd ?? subject.cwd, configDir })
     if ('reason' in placed) return this.cannotComplete(subject, placed.reason)
-    const landed = placed.cwd === subject.cwd ? undefined : placed.cwd
     const gone = route.site === 'launcher' ? this.goneDuringCheck(subject) : undefined
     if (gone !== undefined) return refused(subject, 'blocker', gone)
-    const worker = recordedRole(this.core.agents.spawnMeta(subject.agentId)) === 'worker'
-    if (worker && req.remoteControl === true)
-      return refused(
-        subject,
-        'config',
-        `${subject.name} is a worker, so its successor cannot run with Remote Control; only a coordinator may`,
-      )
+    return { landed: placed.cwd === subject.cwd ? undefined : placed.cwd }
+  }
 
+  /** Writes the handoff and holds the entry pending, the first step that cannot be refused after. */
+  private enter(req: TeleportRequest, restated: string[], cleared: Cleared): Pending {
+    const { subject } = req
+    const { route, move, landed } = cleared
     const descendantId = newMsgId()
     const read = readOnce(this.readArgv)
+    const handoffId = this.recordHandoff(req, descendantId, restated, cleared)
+    const entry = this.pendingEntry(req, { descendantId, handoffId, restated, read }, cleared)
+    this.pending.set(subject.agentId, entry)
+    if (landed !== undefined)
+      this.attachNotes.set(descendantId, {
+        name: subject.name,
+        note: route.cwd === undefined ? landingNote(subject.cwd, landed, route.host) : returnNote(landed),
+      })
+    logEvent('teleport_started', {
+      name: subject.name,
+      from: subject.agentId,
+      to: descendantId,
+      ...(move === undefined ? {} : { account_by: move.by }),
+      ...(req.reason === undefined ? {} : { reason: req.reason }),
+    })
+    return entry
+  }
+
+  private recordHandoff(
+    req: TeleportRequest,
+    descendantId: string,
+    restated: string[],
+    { route, move, landed }: Cleared,
+  ): number {
+    const { subject } = req
     // Stored verbatim, and the broker templates nothing: the moment it does, a
     // handoff becomes a form to fill in and stops being what the session knew.
-    const handoffRow = this.core.append({
+    return this.core.append({
       kind: 'agent_handoff',
       actor: subject.name,
       ref: subject.agentId,
@@ -741,14 +839,21 @@ export class Teleport {
         ...(move === undefined ? {} : { account_to: move.to.dir, account_by: move.by }),
         ...(landed === undefined ? {} : landedMeta(subject.cwd, landed, route.cwd !== undefined)),
       },
-    })
+    }).id
+  }
 
-    const entry: Pending = {
+  private pendingEntry(
+    req: TeleportRequest,
+    { descendantId, handoffId, restated, read }: Started,
+    { identity, route, move, config, remote, worker, landed, leastUsed }: Cleared,
+  ): Pending {
+    const { subject } = req
+    return {
       subject,
       descendantId,
       handoff: req.handoff,
       restated,
-      handoffId: handoffRow.id,
+      handoffId,
       profile: config.profile,
       surface: config.surface,
       surfaceRequested: config.requested,
@@ -774,25 +879,16 @@ export class Teleport {
       ...(landed === undefined ? {} : { landedCwd: landed }),
       ...(leastUsed === undefined ? {} : { leastUsed }),
     }
-    this.pending.set(subject.agentId, entry)
-    if (landed !== undefined)
-      this.attachNotes.set(descendantId, {
-        name: subject.name,
-        note: route.cwd === undefined ? landingNote(subject.cwd, landed, route.host) : returnNote(landed),
-      })
-    logEvent('teleport_started', {
-      name: subject.name,
-      from: subject.agentId,
-      to: descendantId,
-      ...(move === undefined ? {} : { account_by: move.by }),
-      ...(req.reason === undefined ? {} : { reason: req.reason }),
-    })
+  }
 
+  /** Answers the caller, and starts the countdown or, with no one to veto it, the sequence itself. */
+  private commit(entry: Pending, { identity, move, config, remote }: Cleared): TeleportOutcome {
+    const { subject } = entry
     const warnings = this.warningsFor(identity, subject.name)
     const result: TeleportOutcome = {
       ok: true,
       name: subject.name,
-      agentId: descendantId,
+      agentId: entry.descendantId,
       ...(warnings.length > 0 ? { warnings } : {}),
       ...(remote ? { remote: true } : {}),
       placement: placementOf(entry),
