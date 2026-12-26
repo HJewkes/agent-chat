@@ -47,7 +47,8 @@ const allocated = (name: string, worktree: string, meta: Record<string, string> 
   }) as unknown as AgentEventRow
 
 /** Every tree reads as clean and pushed. */
-const cleanGit = async (args: readonly string[]): Promise<string> => (args[0] === 'rev-parse' ? 'origin/main' : '')
+const cleanGit = async (args: readonly string[]): Promise<string> =>
+  args[0] === 'rev-parse' ? 'origin/main' : ''
 
 const finishedPort = (roster: AgentIdentity[], events: AgentEventRow[]): FinishedRetirePort => ({
   roster: () => roster,
