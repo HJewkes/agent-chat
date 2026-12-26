@@ -1,5 +1,8 @@
 import { spawn } from 'node:child_process'
-import { describe, expect, it } from 'vitest'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   FootprintSampler,
   footprintMeta,
@@ -7,6 +10,8 @@ import {
   ownTmpDir,
   parseFootprintMeta,
   parseProcStat,
+  pooledTextReader,
+  PROC_READ_BYTES,
   procFootprintProbe,
   TMP_SAMPLE_EVERY,
   type FootprintProbe,
@@ -72,6 +77,73 @@ describe('reading /proc', () => {
     expect(stat?.rssKb).toBeGreaterThan(0)
     expect(await procFootprintProbe.stat(0)).toBeUndefined()
     expect(await procFootprintProbe.countFiles('/nonexistent-footprint-dir', 5)).toBeUndefined()
+  })
+})
+
+describe('pooledTextReader', () => {
+  let dir: string
+
+  beforeEach(async () => {
+    dir = await fs.mkdtemp(path.join(os.tmpdir(), 'pooled-read-'))
+  })
+
+  afterEach(async () => {
+    vi.restoreAllMocks()
+    await fs.rm(dir, { recursive: true, force: true })
+  })
+
+  const fileOf = async (name: string, text: string): Promise<string> => {
+    const file = path.join(dir, name)
+    await fs.writeFile(file, text)
+    return file
+  }
+
+  // Kills: stopping after the first buffer, and decoding each buffer on its own.
+  it('returns a file longer than one buffer whole, with a character split across two', async () => {
+    const text = `${'x'.repeat(PROC_READ_BYTES - 1)}é${'y'.repeat(2 * PROC_READ_BYTES)}`
+
+    expect(await pooledTextReader()(await fileOf('long', text))).toBe(text)
+  })
+
+  // Kills: one buffer shared by every read.
+  it('keeps the contents of concurrent reads apart', async () => {
+    const texts = Array.from({ length: 40 }, (_, i) => `${i},`.repeat(3000))
+    const files = await Promise.all(texts.map((text, i) => fileOf(`f${i}`, text)))
+
+    expect(await Promise.all(files.map(pooledTextReader()))).toEqual(texts)
+  })
+
+  // Kills: a buffer that is not returned to the pool.
+  it('allocates no more buffers over 1,000 reads than were in flight at once', async () => {
+    const allocate = vi.fn(() => Buffer.alloc(PROC_READ_BYTES))
+    const read = pooledTextReader(allocate)
+    const file = await fileOf('small', 'text')
+
+    for (let batch = 0; batch < 100; batch++) await Promise.all(Array.from({ length: 10 }, () => read(file)))
+
+    expect(allocate.mock.calls.length).toBeLessThanOrEqual(10)
+  })
+
+  // Kills: closing the handle, or returning the buffer, only when the read succeeds.
+  it('closes the handle and keeps the buffer when the read fails', async () => {
+    const open = vi.spyOn(fs, 'open')
+    const allocate = vi.fn(() => Buffer.alloc(PROC_READ_BYTES))
+    const read = pooledTextReader(allocate)
+
+    await expect(read(dir)).rejects.toThrow('EISDIR')
+    await expect(read(dir)).rejects.toThrow('EISDIR')
+
+    const handles = await Promise.all(open.mock.results.map(result => result.value as Promise<fs.FileHandle>))
+    expect(handles.map(handle => handle.fd)).toEqual([-1, -1])
+    expect(allocate).toHaveBeenCalledTimes(1)
+  })
+
+  it('reads a pid that has gone as no sample and no children', async () => {
+    const child = spawn(process.execPath, ['-e', ''], { stdio: 'ignore' })
+    await new Promise(resolve => child.once('exit', resolve))
+
+    expect(await procFootprintProbe.stat(child.pid as number)).toBeUndefined()
+    expect(await procFootprintProbe.children(child.pid as number)).toEqual([])
   })
 })
 
