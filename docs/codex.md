@@ -12,6 +12,7 @@ push. What has shipped:
 - **S3.** A hook that tells the model what waits in that spool (below).
 - **S4.** `agent-chat codex run`, a supervisor that delivers that spool into the thread,
   waking an idle session (below).
+- **`codex queue`.** Delivery into the threads of any other Codex (CC-1765, below).
 
 ## One identity and one spool per thread
 
@@ -37,8 +38,50 @@ For a Codex that `codex run` does not supervise (CC-1765):
   alone. A server that was killed leaves its directory, and the next one to start clears it.
   Undelivered messages stay in the broker, where `chat_inbox` finds those sent to the name
   the session holds now.
-- **Nothing is delivered into the thread yet.** Read messages with `chat_inbox`, or add the
-  S3 hook.
+
+## Delivery by `codex queue`
+
+For the same sessions, those `codex run` does not supervise, the MCP server hands each spooled
+message to `codex queue --thread <threadId> --message <text>` (CC-1765). The process that holds
+the thread then starts the turn. Nothing in `~/.codex` has to change beyond having agent-chat
+as an MCP server, and the broker is not involved.
+
+- **What the model sees.** A user-role message under the same peer header `codex run` uses.
+  Messages that arrive within half a second share one turn.
+- **Which Codex runs it.** The executable of the Codex that started the server, with that
+  Codex's `CODEX_HOME`, both read from `/proc`. On macOS, `codex` on PATH with the default
+  home. No shell is involved.
+- **A failed or timed-out command (10 s) keeps the message.** It is tried again on the next
+  push or agent-chat tool call, and otherwise after 30 s, doubling to 10 minutes. The broker
+  log gets a `codex_queue_failed` line without the text. A command that reported the message
+  as queued counts as delivered however it ended.
+- **Receipt.** A `delivered_to_thread` row per message, with mode `queue`.
+
+Each message has one deliverer:
+
+| Meets                     | What happens                                                                                             |
+| ------------------------- | -------------------------------------------------------------------------------------------------------- |
+| `chat_inbox`, queue first | The message is one line: id, sender, "arrives as its own turn". `after` returns the text                 |
+| `chat_inbox`, inbox first | It shows the text, and the queue drops its copy, even one the broker pushes later                        |
+| S3 hook                   | Silent from the first tool call on. It speaks again while `codex queue` is failing, until a try succeeds |
+| Mail for a name given up  | Whichever of the queue and `chat_inbox` takes it first removes it from the spool                         |
+
+Limits:
+
+- **A thread is reachable only after its first agent-chat tool call.** Nothing names it
+  before that. What came in earlier goes out at that call.
+- **A busy thread gets the message when its turn ends,** not during it.
+- **Each batch costs a turn** on the account the thread runs on, and there is no cap.
+- **An unloaded thread is not reached.** Its MCP server is gone, so the sender is told there
+  is no active session.
+- **An idle thread can take several seconds.** Codex looks at its queue on its own schedule;
+  the live probe measured 8 to 10 s on 0.162.1.
+- **A message over 16,000 characters is cut.** `chat_inbox` returns the full text.
+- **After a reload `chat_inbox` shows recent messages in full again,** including delivered
+  ones, because what was handed over is remembered by the server process only.
+- **Two rare cases can repeat a message:** a command killed at the timeout after Codex stored
+  the message and before it said so, and a batch of reports of which `chat_inbox` already
+  showed a part.
 
 ## S3: the inbox notice hook
 
@@ -85,10 +128,11 @@ timeout = 10
 
 Limits:
 
-- An idle session is not woken. The hook covers a busy session and its turn end only.
+- An idle session is not woken by the hook. It covers a busy session and its turn end only.
 - On a multi-thread app-server host, such as the desktop daemon, a thread gets no notice
   until its first agent-chat tool call, because its spool cannot be told from the others'
-  before that. That `session_id` equals the thread id there is UNVERIFIED on a live Codex.
+  before that. After that call `codex queue` delivers, and the hook speaks only while that
+  fails. That `session_id` equals the thread id there is UNVERIFIED on a live Codex.
 - The pid match holds only if the hook command runs as a direct child of Codex. A wrapper
   script that forks instead of `exec`ing breaks it.
 
@@ -149,10 +193,11 @@ options go to `codex app-server`.
 ## S6: the live wake probe
 
 `AGENT_CHAT_LIVE=1 node scripts/codex-listen-live.mjs` runs the real `codex` binary under
-`agent-chat codex run`, against a mock Responses server, with a scratch HOME, `CODEX_HOME`
+`agent-chat codex run`, and once as a plain app-server with two threads, against a mock Responses server, with a scratch HOME, `CODEX_HOME`
 and `AGENT_CHAT_HOME`, and with hooks trusted only in the scratch home. Run `npm run build`
 first. It exits non-zero if an assertion fails. The probe names every run, since `codex run`
-requires `--name` (CC-1684). The table is the 5/5 run of 2026-10-30.
+requires `--name` (CC-1684). The first five rows are from
+the run of 2026-10-30 and the last two from 2026-12-27, when all seven passed.
 
 | Assertion      | Pass means                                                                                                                                                              | Basement, codex-cli 0.162.1                                               |
 | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
@@ -161,6 +206,8 @@ requires `--name` (CC-1684). The table is the 5/5 run of 2026-10-30.
 | No duplicate   | With the S3 hooks on, the marker is once in model input, as user; the hook's developer notice has no body                                                               | PASS                                                                      |
 | Spool key      | Under the npm node wrapper, the supervisor finds `codex-hosts/<native pid>` through the real parent chain                                                               | PASS                                                                      |
 | Failure path   | With the app-server killed, the supervisor exits non-zero, the pid dir goes, records move to `codex-pending/<name>`, and the next run under the name delivers each once | PASS (CC-1683, ac#1315): exit 137, 2 records kept, 1 copy in the next run |
+| Two threads    | Each thread's message starts one turn in that thread only, as user text under the peer header                                                                           | PASS, about 9 s each                                                      |
+| Busy thread    | A message sent mid-turn, with `chat_inbox` called in that turn, is one line there and arrives once in the next turn                                                     | PASS                                                                      |
 
 Findings from the run:
 

@@ -1,7 +1,8 @@
 #!/usr/bin/env node
 // CC-1525 (S6, PG-15): proves against the real `codex` binary that a peer message wakes or
 // steers a supervised thread. A mock Responses server stands in for the model, and a scratch
-// HOME, CODEX_HOME and AGENT_CHAT_HOME keep the live broker out of it. Run after `npm run build`:
+// HOME, CODEX_HOME and AGENT_CHAT_HOME keep the live broker out of it. CC-1765 adds two threads on
+// one unsupervised app-server, which `codex queue` reaches. Run after `npm run build`:
 //   AGENT_CHAT_LIVE=1 node scripts/codex-listen-live.mjs
 import { execFileSync, spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
@@ -412,6 +413,155 @@ async function failurePath(mock, peer, env) {
   ])
 }
 
+const mcpToml = env => `
+[mcp_servers.agent-chat]
+command = ${JSON.stringify(process.execPath)}
+args = ${JSON.stringify([cli, 'mcp'])}
+default_tools_approval_mode = "approve"
+env = { ${['AGENT_CHAT_HOME', 'AGENT_CHAT_PORT', 'AGENT_CHAT_EXIT_WITH_PID']
+  .map(key => `${key} = ${JSON.stringify(env[key])}`)
+  .join(', ')} }
+`
+
+/** An app-server that no `codex run` supervises, and the turns each of its threads started. */
+async function startThreadHost(env, mockPort) {
+  const codexHome = writeCodexHome('cx-threads', mockPort, false)
+  fs.appendFileSync(path.join(codexHome, 'config.toml'), mcpToml(env))
+  const cwd = path.join(scratch, 'threads')
+  fs.mkdirSync(cwd, { recursive: true })
+  const child = spawn('codex', ['app-server'], {
+    env: { ...env, CODEX_HOME: codexHome },
+    cwd,
+    detached: true,
+    stdio: ['pipe', 'pipe', 'ignore'],
+  })
+  children.add(child)
+  const waiting = new Map()
+  const turns = []
+  createInterface({ input: child.stdout }).on('line', line => {
+    const message = JSON.parse(line)
+    if (message.method === 'turn/started') turns.push(message.params.threadId)
+    if (!message.method) waiting.get(message.id)?.(message)
+  })
+  const write = message => child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', ...message })}\n`)
+  let nextId = 1
+  const request = async (method, params) => {
+    const id = nextId++
+    const reply = new Promise(resolve => waiting.set(id, resolve))
+    write({ id, method, params })
+    const { result, error } = await reply
+    if (error) throw new Error(`${method}: ${JSON.stringify(error)}`)
+    return result
+  }
+  await request('initialize', { clientInfo: { name: 'cx-probe', version: '0' } })
+  write({ method: 'initialized' })
+  const newThread = async () =>
+    (await request('thread/start', { cwd, approvalPolicy: 'never', sandbox: 'read-only' })).thread.id
+  const startTurn = (threadId, text) =>
+    request('turn/start', { threadId, input: [{ type: 'text', text, text_elements: [] }] })
+  return { newThread, startTurn, turnsOf: id => turns.filter(turn => turn === id).length }
+}
+
+const chatTool = (name, args) => ({
+  type: 'function_call',
+  call_id: `call-${randomBytes(3).toString('hex')}`,
+  namespace: 'mcp__agent_chat',
+  name,
+  arguments: JSON.stringify(args),
+})
+
+async function wakeTwoThreads(mock, peer, host) {
+  const threads = []
+  for (const name of ['cx-t-one', 'cx-t-two']) {
+    const id = await host.newThread()
+    mock.replies.push(chatTool('chat_register', { name, status: 'CC-1765 probe thread' }))
+    await host.startTurn(id, `CXSELF-${name}-${nonce} register`)
+    await until(
+      () => requestsWith(mock, `CXSELF-${name}-${nonce}`).length === 2,
+      20_000,
+      `${name} to register`,
+    )
+    threads.push({ id, name, marker: `CXQUEUE-${name}-${nonce}` })
+  }
+  const before = threads.map(thread => host.turnsOf(thread.id))
+  const evidence = []
+  let pass = true
+  for (const { name, marker } of threads) {
+    const sentAt = await peer.send(name, `${marker} from the probe peer`)
+    const reached = await until(() => requestsWith(mock, marker)[0], 20_000, marker).catch(() => null)
+    const item = reached && itemsWith(reached, marker)[0]
+    const own = reached !== null && countIn(reached, `CXSELF-${name}-${nonce}`) > 0
+    const headed = item?.role === 'user' && JSON.stringify(item).includes('agent-chat messages')
+    pass &&= own && headed && countIn(reached, marker) === 1
+    evidence.push(`${name}: ${reached?.at - sentAt} ms, role=${item?.role} header=${headed} ownThread=${own}`)
+  }
+  await sleep(2_000)
+  const started = threads.map((thread, i) => host.turnsOf(thread.id) - before[i])
+  check('two threads, each woken by its own message only', pass && started.join() === '1,1', [
+    ...evidence,
+    `turns started per thread: ${started.join()}`,
+  ])
+  return threads[0]
+}
+
+async function queueWhileBusy(mock, peer, host, thread) {
+  const marker = `CXBUSY-${nonce}`
+  const first = mock.requests.length
+  const before = host.turnsOf(thread.id)
+  mock.replies.push(toolCall('sleep 8'), chatTool('chat_inbox', {}))
+  await host.startTurn(thread.id, `CXBUSYSTART-${nonce} start the sleep`)
+  await until(() => mock.requests.length > first, 15_000, 'the busy turn')
+  await sleep(1_000)
+  await peer.send(thread.name, `${marker} sent mid-turn`)
+  const carrying = await until(() => requestsWith(mock, marker)[0], 30_000, 'the queued turn').catch(
+    () => null,
+  )
+  await sleep(3_000)
+  const last = mock.requests.at(-1)
+  const inbox = JSON.stringify(
+    mock.requests[first + 2]?.body.input.findLast(item => item.type === 'function_call_output')?.output ?? '',
+  )
+  const named = inbox.includes('arrives as its own turn') && !inbox.includes(marker)
+  const afterTurn = carrying !== null && mock.requests.indexOf(carrying) === first + 3
+  const turns = host.turnsOf(thread.id) - before
+  check(
+    'a busy thread gets it once, after the turn that called chat_inbox',
+    named && afterTurn && turns === 2 && countIn(last, marker) === 1,
+    [
+      `chat_inbox in the busy turn: ${inbox.slice(-170)}`,
+      `marker first in request ${mock.requests.indexOf(carrying) + 1}, the busy turn was ${first + 1} to ${first + 3}`,
+      `turns started ${turns}; marker copies in the final model input ${countIn(last, marker)}`,
+    ],
+  )
+}
+
+/** Each part gets its own mock, so parts that share only the broker and the peer run side by side. */
+async function withMock(part) {
+  const port = await freePort()
+  const mock = await startMock(port)
+  mock.port = port
+  try {
+    await part(mock)
+  } finally {
+    mock.server.closeAllConnections()
+    mock.server.close()
+  }
+}
+
+const probeParts = (peer, env) => [
+  async mock => {
+    const run = await idleWakeAndSpoolKey(mock, peer, env)
+    await midTurnSteer(mock, peer, run)
+    await stopRun(run)
+  },
+  async mock => stopRun(await noDuplicate(mock, peer, env)),
+  mock => failurePath(mock, peer, env),
+  async mock => {
+    const host = await startThreadHost(env, mock.port)
+    await queueWhileBusy(mock, peer, host, await wakeTwoThreads(mock, peer, host))
+  },
+]
+
 function signal(pid, name) {
   try {
     process.kill(pid, name)
@@ -427,20 +577,11 @@ async function stopRun(run) {
 
 async function main() {
   fs.mkdirSync(scratch, { recursive: true })
-  const [mockPort, brokerPort] = await Promise.all([freePort(), freePort()])
-  const env = scrubbedEnv(brokerPort)
-  const mock = await startMock(mockPort)
-  mock.port = mockPort
+  const env = scrubbedEnv(await freePort())
   try {
     const peer = await startPeer(env)
-    const run = await idleWakeAndSpoolKey(mock, peer, env)
-    await midTurnSteer(mock, peer, run)
-    await stopRun(run)
-    await stopRun(await noDuplicate(mock, peer, env))
-    await failurePath(mock, peer, env)
+    await Promise.all(probeParts(peer, env).map(withMock))
   } finally {
-    mock.server.closeAllConnections()
-    mock.server.close()
     for (const child of children) signal(-child.pid, 'SIGKILL')
     const brokerPidFile = path.join(env.AGENT_CHAT_HOME, 'broker.pid')
     if (fs.existsSync(brokerPidFile)) signal(Number(fs.readFileSync(brokerPidFile, 'utf8')), 'SIGTERM')
@@ -448,7 +589,7 @@ async function main() {
     fs.rmSync(scratch, { recursive: true, force: true })
   }
   console.log(`${results.filter(Boolean).length}/${results.length} assertions passed`)
-  process.exitCode = results.every(Boolean) && results.length === 5 ? 0 : 1
+  process.exitCode = results.every(Boolean) && results.length === 7 ? 0 : 1
 }
 
 await main()
