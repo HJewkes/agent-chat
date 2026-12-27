@@ -74,8 +74,8 @@ Limits:
 - **Each batch costs a turn** on the account the thread runs on, and there is no cap.
 - **An unloaded thread is not reached.** Its MCP server is gone, so the sender is told there
   is no active session.
-- **An idle thread can take several seconds.** Codex looks at its queue on its own schedule;
-  the live probe measured 8 to 10 s on 0.162.1.
+- **An idle thread can take several seconds.** In the live probe `codex queue` had accepted the
+  message about 0.6 s after the send, and Codex started the turn 8 to 10 s after it.
 - **A message over 16,000 characters is cut.** `chat_inbox` returns the full text.
 - **After a reload `chat_inbox` shows recent messages in full again,** including delivered
   ones, because what was handed over is remembered by the server process only.
