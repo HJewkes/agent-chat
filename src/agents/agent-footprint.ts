@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
+import { StringDecoder } from 'node:string_decoder'
 import type { AgentIdentity } from '../protocol.js'
 
 /**
@@ -105,11 +106,42 @@ async function readOr<T>(read: () => Promise<T>, fallback: T): Promise<T> {
   }
 }
 
+export const PROC_READ_BYTES = 4096
+
+/**
+ * `fs.readFile` allocates a large buffer for a file that reports no size, as /proc files do; at this
+ * sampler's rate that forces full collections of the whole broker heap. This reads through buffers it
+ * keeps, one per read in flight at the peak.
+ */
+export function pooledTextReader(
+  allocate: () => Buffer = () => Buffer.allocUnsafeSlow(PROC_READ_BYTES),
+): (file: string) => Promise<string> {
+  const free: Buffer[] = []
+  return async file => {
+    const handle = await fs.open(file)
+    const buffer = free.pop() ?? allocate()
+    try {
+      const decoder = new StringDecoder('utf8')
+      let text = ''
+      for (;;) {
+        const { bytesRead } = await handle.read(buffer, 0, buffer.length, null)
+        if (bytesRead === 0) return text + decoder.end()
+        text += decoder.write(buffer.subarray(0, bytesRead))
+      }
+    } finally {
+      free.push(buffer)
+      await handle.close()
+    }
+  }
+}
+
+const readProcText = pooledTextReader()
+
 /** Every thread's children file: a child belongs to the thread that forked it. */
 async function procChildren(pid: number): Promise<number[]> {
   const threads = await fs.readdir(`/proc/${pid}/task`)
   const lists = await Promise.all(
-    threads.map(tid => readOr(() => fs.readFile(`/proc/${pid}/task/${tid}/children`, 'utf8'), '')),
+    threads.map(tid => readOr(() => readProcText(`/proc/${pid}/task/${tid}/children`), '')),
   )
   return lists.flatMap(list => list.split(' ').filter(Boolean).map(Number))
 }
@@ -132,7 +164,7 @@ async function walkFiles(root: string, cap: number): Promise<number> {
 }
 
 export const procFootprintProbe: FootprintProbe = {
-  stat: pid => readOr(async () => parseProcStat(await fs.readFile(`/proc/${pid}/stat`, 'utf8')), undefined),
+  stat: pid => readOr(async () => parseProcStat(await readProcText(`/proc/${pid}/stat`)), undefined),
   children: pid => readOr(() => procChildren(pid), []),
   tmpDir: pid => readOr(() => procTmpDir(pid), undefined),
   countFiles: (dir, cap) =>
