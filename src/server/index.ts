@@ -15,6 +15,7 @@ import { TOOL_DEFINITIONS, ToolHandler } from './tools.js'
 import { terminalAnchor } from './anchor.js'
 import {
   claudeSessionId,
+  currentCodexThread,
   currentSessionHost,
   hostIdentity,
   hostMarker,
@@ -30,6 +31,8 @@ import { disambiguated, provisionalName } from './provisional.js'
 import { exitWhenStdinEnds } from './stdio-lifetime.js'
 import { resolveAutoStart, resolveContextHintPolicy, resolveParkAdvicePolicy } from '../config.js'
 import { logEvent } from '../broker/log.js'
+import { writeDelivered } from '../codex/delivery-receipt.js'
+import { QueueDelivery } from '../codex/queue-delivery.js'
 import { ContextHinter, withHint } from './context-hint.js'
 import { readWait } from './human-wait.js'
 import { ParkAdvisor, readParkBudget } from './park-advisor.js'
@@ -41,7 +44,7 @@ import {
   spoolRecord,
   type SpoolDeps,
 } from './inbox-spool.js'
-import { adoptCodexThread, codexThreadBinder, type ThreadBinder } from './codex-thread.js'
+import { adoptCodexThread, codexThreadBinder, setQueued, type ThreadBinder } from './codex-thread.js'
 
 /**
  * Claude Code sends this when a tool-approval dialog opens in this session.
@@ -76,6 +79,15 @@ const CODEX_DELIVERY = [
   'message from the agent-chat supervisor, as a notice that agent-chat messages are waiting, or only',
   'when you call chat_inbox. Call chat_inbox at the start and at the end of every turn, and never',
   'conclude that no one replied without checking it first.',
+]
+
+// CC-1765: without `codex run`, the first tool call is what tells the server which thread to deliver to.
+const CODEX_QUEUE_DELIVERY = [
+  'This host does not display pushed MCP messages. Call chat_inbox at the start of your first turn: until',
+  'an agent-chat tool has been called, messages from other sessions cannot reach you. After that they',
+  'arrive as a user message under an agent-chat header, in a turn of their own, once the running turn has',
+  'ended. chat_inbox names a message that arrives that way without repeating its text. Never conclude',
+  'that no one replied without calling chat_inbox first.',
 ]
 
 const INSTRUCTIONS_RULES = [
@@ -161,8 +173,12 @@ export const INSTRUCTIONS = instructionsWith(CHANNEL_DELIVERY)
 
 export const CODEX_INSTRUCTIONS = instructionsWith(CODEX_DELIVERY)
 
-export const instructionsFor = (harness: Harness): string =>
-  harness === 'codex' ? CODEX_INSTRUCTIONS : INSTRUCTIONS
+export const CODEX_QUEUE_INSTRUCTIONS = instructionsWith(CODEX_QUEUE_DELIVERY)
+
+export const instructionsFor = (harness: Harness, queued = false): string => {
+  if (harness !== 'codex') return INSTRUCTIONS
+  return queued ? CODEX_QUEUE_INSTRUCTIONS : CODEX_INSTRUCTIONS
+}
 
 /**
  * Identity handed to a spawned agent by its launch plan. Both must be present:
@@ -546,13 +562,14 @@ export type ChannelParams = {
 /**
  * The two push callbacks the broker client drives. With a `spoolDir` (a print-mode
  * host, CC-1455) each push is also spooled as the exact content and attributes it
- * was pushed with; the push itself is sent either way.
+ * was pushed with; the push itself is sent either way. `onSpooled` runs after each.
  */
 export function channelDelivery(
   notify: (params: ChannelParams) => void,
   hint: () => string | undefined,
   spoolDir?: string,
   deps?: SpoolDeps,
+  onSpooled?: () => void,
 ): { deliver: (message: DeliveredMessage) => void; deliverSystemEvents: (events: SystemEvent[]) => void } {
   const send = (params: ChannelParams, msgId?: string, at?: number): void => {
     notify(params)
@@ -569,6 +586,7 @@ export function channelDelivery(
       },
       deps,
     )
+    onSpooled?.()
   }
   return {
     // The context hint rides this frame rather than being pushed on a timer:
@@ -616,6 +634,7 @@ function startParkAdvisor(mcp: Server, broker: BrokerClient, handler: ToolHandle
 
 export async function startMcpServer(): Promise<void> {
   const host = currentSessionHost()
+  const unsupervised = isUnsupervisedCodex(host.harness, process.env)
   const mcp = new Server(
     { name: 'agent-chat', version: '0.1.0' },
     {
@@ -630,7 +649,7 @@ export async function startMcpServer(): Promise<void> {
         },
         tools: {},
       },
-      instructions: instructionsFor(host.harness),
+      instructions: instructionsFor(host.harness, unsupervised),
     },
   )
 
@@ -654,16 +673,27 @@ export async function startMcpServer(): Promise<void> {
     hostPid: host.hostPid,
     harness: host.harness,
   })
-  const unsupervised = isUnsupervisedCodex(host.harness, process.env)
   if (host.harness === 'codex' && host.hostPid !== undefined) {
     if (unsupervised) adoptCodexThread(host.hostPid)
     else adoptCodexHost(host.hostPid, codexKeepName(process.env))
   }
   const spawned = launched && spoolDir ? { ...launched, inboxSpool: true as const } : launched
+  const queue =
+    unsupervised && spoolDir !== undefined && host.hostPid !== undefined
+      ? new QueueDelivery({
+          dir: spoolDir,
+          hostPid: host.hostPid,
+          threadId: currentCodexThread,
+          onWorking: setQueued,
+          onDelivered: delivery => writeDelivered(handler.name() ?? 'codex', delivery),
+        })
+      : undefined
   const { deliver, deliverSystemEvents } = channelDelivery(
     params => void mcp.notification({ method: 'notifications/claude/channel', params }),
     () => hinter.hint(),
     spoolDir,
+    undefined,
+    () => queue?.soon(),
   )
 
   /**
@@ -721,13 +751,18 @@ export async function startMcpServer(): Promise<void> {
   // A readopted session already holds its name, so the handler must know it —
   // otherwise chat_register would look unmade and the model would be told to
   // call it, which is the confusion this whole path exists to remove.
-  const handler = new ToolHandler(broker, spawned?.name, sessionName, () => hinter.hint(), spoolDir)
-  const onThread = codexThreadBinder({
+  const handler = new ToolHandler(broker, spawned?.name, sessionName, () => hinter.hint(), spoolDir, queue)
+  const bindThread = codexThreadBinder({
     broker,
     hostPid: host.hostPid,
     readopt: async () => (spawned ? undefined : readopt(broker, currentSessionHost())),
     onRegistered: name => handler.adoptRegistered(name),
   })
+  const onThread: ThreadBinder = async threadId => {
+    await bindThread(threadId)
+    // Binding releases what waited for a thread, and any later call retries what failed.
+    queue?.soon()
+  }
   serveTools(mcp, handler, unsupervised ? onThread : undefined)
   startParkAdvisor(mcp, broker, handler)
 

@@ -66,7 +66,7 @@ export interface ThreadDelivery {
   threadId: string
   /** Delivery time minus the message's own; undefined for a record spooled without a time. */
   latencyMs: number | undefined
-  mode: 'steer' | 'start'
+  mode: 'steer' | 'start' | 'queue'
 }
 
 /** Put claimed records back under their own names, and say how many made it back. */

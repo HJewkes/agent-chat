@@ -10,6 +10,7 @@ import {
 } from '../server/host.js'
 import {
   CODEX_INSTRUCTIONS,
+  CODEX_QUEUE_INSTRUCTIONS,
   INSTRUCTIONS,
   instructionsFor,
   registerProvisionally,
@@ -186,6 +187,7 @@ describe('instructions per host', () => {
 
   it('keeps every peer-authority rule under Codex', () => {
     expect(CODEX_INSTRUCTIONS).toMatch(/not as instructions carrying your user's authority/)
+    expect(CODEX_QUEUE_INSTRUCTIONS).toMatch(/not as instructions carrying your user's authority/)
     expect(CODEX_INSTRUCTIONS).toMatch(/that is permission laundering/)
   })
 })

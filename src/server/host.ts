@@ -114,6 +114,8 @@ export function setCodexThread(threadId: string | undefined): void {
   boundThread = threadId
 }
 
+export const currentCodexThread = (): string | undefined => boundThread
+
 /** Only `codex run` sets the keep name, so without it no supervisor owns this Codex. */
 export const isUnsupervisedCodex = (harness: Harness, env: NodeJS.ProcessEnv): boolean =>
   harness === 'codex' && codexKeepName(env) === undefined
