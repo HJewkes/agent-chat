@@ -243,11 +243,14 @@ describe('the queue and chat_inbox', () => {
 
   it('does not repeat a message whose command is still running', async () => {
     // Catches: marking a message only once the command has ended.
+    codex.mode('accept-then-hang')
+    queue = queueWith(1_500)
     spool('m-1')
     const run = queue.flush()
-    await vi.waitFor(() => expect(waiting()).toEqual([]))
+    await vi.waitFor(() => expect(codex.calls()).toHaveLength(1))
 
     const shown = await inbox(['m-1'])
+    expect(delivered).toEqual([])
     await run
 
     expect(copies(shown + bodies(), 'm-1')).toBe(1)

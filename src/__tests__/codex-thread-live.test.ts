@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { codexInboxHookOutput } from '../cli/verbs/inbox-hook.js'
 import { BrokerClient } from '../client/broker-client.js'
 import { PEER_HEADER } from '../codex/supervisor.js'
 import type { ServerMessage } from '../protocol.js'
@@ -235,6 +236,8 @@ describe('delivery by `codex queue`', () => {
     const two = await startServer()
     await one.call('chat_register', { name: 'cx-q-one' }, threadId(1))
     await two.call('chat_register', { name: 'cx-q-two' }, threadId(2))
+    // Past the run that each call starts, so only the push can deliver what follows.
+    await pause(PAST_DEBOUNCE_MS)
 
     await send('cx-q-one', 'for one')
     await send('cx-q-two', 'for two')
@@ -260,6 +263,33 @@ describe('delivery by `codex queue`', () => {
     await thread.call('chat_list', {}, threadId(7))
 
     await expect.poll(() => codex.calls().map(call => call.thread), { timeout: 5_000 }).toEqual([threadId(7)])
+  })
+
+  it('is not announced by the hook as well, unless the queue refuses', async () => {
+    // Catches: a hook that speaks for a message on its way, and one that stays silent when nothing delivers.
+    const hook = (): string =>
+      codexInboxHookOutput('stop', JSON.stringify({ session_id: threadId(9) }), {
+        env: {},
+        hostPid: process.pid,
+      })
+    codex.mode('accept')
+    const thread = await startServer()
+    await thread.call('chat_register', { name: 'cx-q-hook' }, threadId(9))
+    await send('cx-q-hook', 'on its way')
+    await expect.poll(() => spooled('codex-threads', thread.pid), { interval: 10 }).toEqual(['on its way'])
+    expect(hook()).toBe('')
+    await expect.poll(() => codex.calls().length, { timeout: 5_000 }).toBe(1)
+
+    codex.mode('refuse')
+    await send('cx-q-hook', 'refused at first')
+    await expect.poll(hook, { timeout: 5_000 }).toContain('1 message waiting')
+    codex.mode('accept')
+    await thread.call('chat_list', {}, threadId(9))
+
+    await expect.poll(() => codex.calls().length, { timeout: 5_000 }).toBe(2)
+    expect(codex.calls()[1]?.message).toContain('refused at first')
+    expect(codex.calls()[1]?.message).not.toContain('on its way')
+    expect(hook()).toBe('')
   })
 
   it('leaves mail from a name given up to chat_inbox when that call reads it first', async () => {

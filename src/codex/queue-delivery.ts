@@ -105,7 +105,10 @@ export class QueueDelivery {
 
   /** Deliver until the spool is empty or a try fails. A call during a run follows it. */
   flush(): Promise<void> {
-    const run = (this.running ?? Promise.resolve()).then(() => this.drain())
+    const run = (this.running ?? Promise.resolve())
+      .then(() => this.drain())
+      // A full or read-only disk must not end the server, which holds the session's tools.
+      .catch((error: unknown) => logEvent('codex_queue_failed', { pid: process.pid, reason: String(error) }))
     this.running = run
     return run
   }
