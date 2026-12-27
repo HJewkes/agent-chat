@@ -185,7 +185,7 @@ interface HeldFrame {
  * session, and the durable agent would go quietly missing from the roster at
  * exactly the moment the roster is meant to be the trustworthy view.
  */
-type Identity = Omit<Extract<ClientMessage, { t: 'register' }>, 't'>
+export type Identity = Omit<Extract<ClientMessage, { t: 'register' }>, 't'>
 
 export interface BrokerClientOptions {
   /**
@@ -343,6 +343,16 @@ export class BrokerClient {
     } finally {
       this.reregistering = false
     }
+  }
+
+  /** The registration a reconnect replays; undefined when this client never registered. */
+  heldRegistration(): Readonly<Identity> | undefined {
+    return this.identity ?? undefined
+  }
+
+  /** CC-1765: replay this from now on. For a `readopt`, whose frame does not carry what it restored. */
+  holdRegistration(identity: Identity): void {
+    this.identity = identity
   }
 
   /** CC-1719: the held registration sent again on demand; undefined when this client never registered. */

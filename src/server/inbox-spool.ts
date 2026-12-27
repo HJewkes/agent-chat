@@ -2,7 +2,7 @@ import nodeFs from 'node:fs'
 import path from 'node:path'
 import { hostChannelStatus, type ArgvReader } from '../broker/host-channels.js'
 import { AGENT_NAME_PATTERN } from '../launch-identity.js'
-import { agentDir, codexHostDir, codexPendingDir } from '../paths.js'
+import { agentDir, codexHostDir, codexPendingDir, codexThreadDir } from '../paths.js'
 import { isAlive } from '../suite-slots.js'
 import type { Harness } from './host.js'
 
@@ -49,6 +49,9 @@ export const inboxSpoolDir = (agentId: string): string => path.join(agentDir(age
 /** The spool of one Codex process, which renders no channel push at all (CC-1509). */
 export const codexInboxSpoolDir = (hostPid: number): string => path.join(codexHostDir(hostPid), 'inbox')
 
+/** The spool of one MCP server under an unsupervised Codex, so of one thread (CC-1765). */
+export const codexThreadSpoolDir = (mcpPid: number): string => path.join(codexThreadDir(mcpPid), 'inbox')
+
 /**
  * CC-1669: set by the launcher on a host it starts with `-p`. Reading the host's argv
  * is the fallback, since a prompt holding a bare `--` hides `-p` from a `ps` line.
@@ -59,7 +62,8 @@ export const launchedInPrintMode = (env: NodeJS.ProcessEnv): boolean => env[HOST
 
 /**
  * The spool dir to write, or `undefined` when this server must not spool: a Codex
- * host always spools, since it drops every push; otherwise only a spawned agent
+ * host always spools, since it drops every push, under its own pid when `codex run`
+ * supervises it and under this server's when not (CC-1765); otherwise only a spawned agent
  * whose launch opted in and whose host is in print mode. Print mode is the
  * launcher's word when it gave one, else the broker's own argv read, so an older
  * launch and the broker never disagree on what "print" means.
@@ -70,9 +74,14 @@ export function resolveInboxSpool(opts: {
   hostPid: number | undefined
   harness?: Harness
   read?: ArgvReader
+  mcpPid?: number
 }): string | undefined {
-  if (opts.harness === 'codex')
-    return opts.hostPid === undefined ? undefined : codexInboxSpoolDir(opts.hostPid)
+  if (opts.harness === 'codex') {
+    if (opts.hostPid === undefined) return undefined
+    return codexKeepName(opts.env) === undefined
+      ? codexThreadSpoolDir(opts.mcpPid ?? process.pid)
+      : codexInboxSpoolDir(opts.hostPid)
+  }
   if (opts.agentId === undefined || !opts.env.AGENT_CHAT_INBOX_SPOOL) return undefined
   const print =
     launchedInPrintMode(opts.env) || hostChannelStatus(opts.hostPid, 'agent-chat', opts.read) === 'print'

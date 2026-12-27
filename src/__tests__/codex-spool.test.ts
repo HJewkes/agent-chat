@@ -38,11 +38,11 @@ const spooled = (dir: string): string[] =>
   fs.existsSync(dir) ? fs.readdirSync(dir).filter(name => name.endsWith('.json')) : []
 
 describe('resolveInboxSpool for a Codex host', () => {
-  it('spools under the Codex pid with no agentId, no opt-in and an interactive argv', () => {
+  it('spools a supervised Codex under its pid with no agentId, no opt-in and an interactive argv', () => {
     // Catches: leaving the Codex branch behind the agentId or print gates.
     const dir = resolveInboxSpool({
       agentId: undefined,
-      env: {},
+      env: { [CODEX_KEEP_ENV]: 'scout' },
       hostPid: CODEX_PID,
       harness: 'codex',
       read: () => INTERACTIVE_ARGV,

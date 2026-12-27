@@ -19,6 +19,8 @@ import {
   hostIdentity,
   hostMarker,
   isLaunchedProcess,
+  isStandInSessionId,
+  isUnsupervisedCodex,
   type Harness,
   type SessionHost,
 } from './host.js'
@@ -39,6 +41,7 @@ import {
   spoolRecord,
   type SpoolDeps,
 } from './inbox-spool.js'
+import { adoptCodexThread, codexThreadBinder, type ThreadBinder } from './codex-thread.js'
 
 /**
  * Claude Code sends this when a tool-approval dialog opens in this session.
@@ -434,8 +437,11 @@ export async function registerProvisionally(
   //
   // CC-1545: `codex run --name` asks for a name, so that one is tried first and is not
   // provisional. Held by someone else, the session still comes up under a derived name.
-  const { harness, ...identity } = host
-  if (identity.sessionId === undefined) return undefined
+  const { harness, sessionId, ...hostProcess } = host
+  if (sessionId === undefined) return undefined
+  // CC-1765: the broker mints a durable identity per session id and only a closing connection detaches
+  // it, so sending the stand-in would leave a row that reads live forever once the thread id replaces it.
+  const identity = isStandInSessionId(sessionId) ? hostProcess : { ...hostProcess, sessionId }
 
   const observed = await observedRegistration()
   const derived = provisionalName({ cwd: process.cwd(), worktreePath: observed.observed?.worktreePath })
@@ -465,8 +471,8 @@ export async function registerProvisionally(
     if (requested !== undefined && (await attempt(requested, false))) return requested
     if (derived === undefined) return undefined
     if (await attempt(derived)) return derived
-    // Every Codex id on a machine ends in the same hostname, so its pid is the seed that differs.
-    const seed = harness === 'codex' ? String(identity.hostPid) : identity.sessionId
+    // Every pid-keyed Codex id on a machine ends in the same hostname, so what precedes it is the seed.
+    const seed = harness === 'codex' ? sessionId.split('@')[0] : sessionId
     const fallback = disambiguated(derived, seed, process.pid)
     return (await attempt(fallback)) ? fallback : undefined
   } catch {
@@ -480,9 +486,11 @@ export async function registerProvisionally(
  * the notification (the channel protocol has no addressing).
  */
 /** The tool surface every session's client sees; exported so its wire shape can be pinned. */
-export function serveTools(mcp: Server, handler: ToolHandler): void {
+export function serveTools(mcp: Server, handler: ToolHandler, onThread?: ThreadBinder): void {
   mcp.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [...TOOL_DEFINITIONS] }))
   mcp.setRequestHandler(CallToolRequestSchema, async request => {
+    // CC-1765: before the tool, so the tool already runs under the thread's own identity.
+    await onThread?.(request.params._meta?.threadId)
     try {
       return await handler.handle(request.params.name, request.params.arguments ?? {})
     } catch (err) {
@@ -646,8 +654,11 @@ export async function startMcpServer(): Promise<void> {
     hostPid: host.hostPid,
     harness: host.harness,
   })
-  if (host.harness === 'codex' && host.hostPid !== undefined)
-    adoptCodexHost(host.hostPid, codexKeepName(process.env))
+  const unsupervised = isUnsupervisedCodex(host.harness, process.env)
+  if (host.harness === 'codex' && host.hostPid !== undefined) {
+    if (unsupervised) adoptCodexThread(host.hostPid)
+    else adoptCodexHost(host.hostPid, codexKeepName(process.env))
+  }
   const spawned = launched && spoolDir ? { ...launched, inboxSpool: true as const } : launched
   const { deliver, deliverSystemEvents } = channelDelivery(
     params => void mcp.notification({ method: 'notifications/claude/channel', params }),
@@ -711,7 +722,13 @@ export async function startMcpServer(): Promise<void> {
   // otherwise chat_register would look unmade and the model would be told to
   // call it, which is the confusion this whole path exists to remove.
   const handler = new ToolHandler(broker, spawned?.name, sessionName, () => hinter.hint(), spoolDir)
-  serveTools(mcp, handler)
+  const onThread = codexThreadBinder({
+    broker,
+    hostPid: host.hostPid,
+    readopt: async () => (spawned ? undefined : readopt(broker, currentSessionHost())),
+    onRegistered: name => handler.adoptRegistered(name),
+  })
+  serveTools(mcp, handler, unsupervised ? onThread : undefined)
   startParkAdvisor(mcp, broker, handler)
 
   if (waitsForBroker) {
@@ -720,7 +737,8 @@ export async function startMcpServer(): Promise<void> {
         if (!(await registerSpawned(broker, spawned))) retryRegistration(broker, spawned)
         return
       }
-      const name = await joinAsSession(broker, host, requested)
+      // Read again: a tool call may have named this Codex thread while the broker was away.
+      const name = await joinAsSession(broker, currentSessionHost(), requested)
       if (name !== undefined) handler.adoptIfUnnamed(name)
     }
     joinWhenBrokerAppears(broker, join)
