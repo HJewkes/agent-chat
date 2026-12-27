@@ -30,9 +30,13 @@ For a Codex that `codex run` does not supervise (CC-1765):
   then the session is reachable under a name derived from its directory, and the broker
   keeps no durable identity for it.
 - **A reloaded thread gets its name back** at that first call, if no other session holds it.
+  Mail that came in under the derived name before then stays in the spool, because the broker
+  keys an inbox on the current name. `chat_inbox` returns that mail once, ahead of the
+  reclaimed name's own inbox, and clears it.
 - **The spool belongs to one server process.** One thread's exit leaves the others' records
   alone. A server that was killed leaves its directory, and the next one to start clears it.
-  Undelivered messages stay in the broker for `chat_inbox`.
+  Undelivered messages stay in the broker, where `chat_inbox` finds those sent to the name
+  the session holds now.
 - **Nothing is delivered into the thread yet.** Read messages with `chat_inbox`, or add the
   S3 hook.
 

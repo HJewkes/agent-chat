@@ -168,6 +168,26 @@ describe('the identity of a Codex thread', () => {
     expect(back[0]?.provisional).toBeUndefined()
   })
 
+  it('still reads, in its first call, what came in under the derived name before the reload was bound', async () => {
+    // Catches: a reclaim that strands mail keyed on the derived name, which then blocks every Stop.
+    const first = await startServer()
+    await first.call('chat_register', { name: 'cx-mail' }, threadId(6))
+    await send('cx-mail', 'sent to the chosen name')
+    await first.close()
+    await expect.poll(async () => (await sessions()).some(s => s.name === 'cx-mail')).toBe(false)
+    const second = await startServer()
+    const derived = (await sessions()).find(session => session.cwd === WORK)?.name as string
+    await send(derived, 'sent to the derived name')
+    await expect.poll(() => spooled('codex-threads', second.pid)).toEqual(['sent to the derived name'])
+
+    const inbox = await second.call('chat_inbox', {}, threadId(6))
+
+    expect((await sessions()).filter(s => s.cwd === WORK).map(s => s.name)).toEqual(['cx-mail'])
+    expect(inbox).toContain('sent to the derived name')
+    expect(inbox).toContain('sent to the chosen name')
+    expect(spooled('codex-threads', second.pid)).toEqual([])
+  })
+
   it('ignores a thread id that is not a UUID', async () => {
     // Catches: taking any string from _meta as an identity.
     const thread = await startServer()

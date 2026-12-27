@@ -30,6 +30,8 @@ export interface SpoolRecord {
   meta: Record<string, string>
   /** The pushed content, context hint and all. */
   text: string
+  /** CC-1765: received under a name this session gave up, so only the spool can still return it. */
+  carried?: true
 }
 
 export interface SpoolDeps {

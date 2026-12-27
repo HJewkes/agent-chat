@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import { clampLimit, positiveLimit } from '../../args.js'
 import type { DeliveredMessage, ServerMessage } from '../../protocol.js'
+import { takeCarriedMail, type CarriedMail } from '../carried-mail.js'
 import { defineTool } from '../command.js'
 import { withHint } from '../context-hint.js'
 import { clearSpooled } from '../inbox-spool.js'
@@ -8,8 +9,7 @@ import { clearSpooled } from '../inbox-spool.js'
 /** Upper bound on a replay request, so one tool call cannot flood a session's context. */
 const INBOX_MAX = 50
 
-function formatInbox(messages: DeliveredMessage[], after?: string): string {
-  if (messages.length === 0) return after ? `No messages after ${after}.` : 'No messages yet.'
+function formatRows(messages: DeliveredMessage[]): string {
   const rows = messages.map(m => {
     const tags = [
       m.shown ? 'shown' : null,
@@ -27,7 +27,21 @@ function formatInbox(messages: DeliveredMessage[], after?: string): string {
     const suffix = tags.length > 0 ? ` (${tags.join(', ')})` : ''
     return `- [${m.msgId}] from ${m.from}${suffix}: ${m.text}`
   })
-  return `${after ? 'Messages' : 'Recent messages'}:\n${rows.join('\n')}`
+  return rows.join('\n')
+}
+
+function formatInbox(messages: DeliveredMessage[], after?: string): string {
+  if (messages.length === 0) return after ? `No messages after ${after}.` : 'No messages yet.'
+  return `${after ? 'Messages' : 'Recent messages'}:\n${formatRows(messages)}`
+}
+
+/** CC-1765: these ids belong to the former name's inbox, so the broker refuses them as `after`. */
+function formatCarried({ messages, left }: CarriedMail): string {
+  const more = left > 0 ? `\n(${left} more under that name: call chat_inbox again)` : ''
+  return (
+    'Received under the name this session held before it got its own back ' +
+    `(shown once; do not pass these ids as after):\n${formatRows(messages)}${more}\n\n`
+  )
 }
 
 export const chatInbox = defineTool({
@@ -49,10 +63,9 @@ export const chatInbox = defineTool({
   }),
   result: z.string(),
   async run({ limit, after }, ctx) {
+    const rows = clampLimit(limit, after === undefined ? 10 : INBOX_MAX, INBOX_MAX)
     const res = (await ctx.broker.request(
-      after === undefined
-        ? { t: 'inbox', limit: clampLimit(limit, 10, INBOX_MAX) }
-        : { t: 'inbox', limit: clampLimit(limit, INBOX_MAX, INBOX_MAX), after },
+      { t: 'inbox', limit: rows, ...(after === undefined ? {} : { after }) },
       'inbox_result',
     )) as Extract<ServerMessage, { t: 'inbox_result' }>
     if (res.error) throw new Error(res.error)
@@ -62,7 +75,9 @@ export const chatInbox = defineTool({
         ctx.inboxSpool,
         res.messages.map(m => m.msgId),
       )
-    const text = formatInbox(res.messages, after)
+    // After the clear, so a message the broker returned is not repeated as carried.
+    const carried = ctx.inboxSpool === undefined ? undefined : takeCarriedMail(ctx.inboxSpool, rows)
+    const text = `${carried?.messages.length ? formatCarried(carried) : ''}${formatInbox(res.messages, after)}`
     const last = res.messages.at(-1)
     const body =
       res.truncated && last

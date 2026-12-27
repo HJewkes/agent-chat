@@ -5,6 +5,7 @@ import type { BrokerClient, Identity } from '../client/broker-client.js'
 import { cliEntry, codexThreadDir } from '../paths.js'
 import type { ServerMessage } from '../protocol.js'
 import { isAlive } from '../suite-slots.js'
+import { carrySpooledMail } from './carried-mail.js'
 import { codexThreadSessionId, hostMarker, setCodexThread } from './host.js'
 import { codexInboxSpoolDir, codexThreadSpoolDir } from './inbox-spool.js'
 
@@ -136,6 +137,8 @@ async function bind(deps: ThreadBinderDeps, threadId: string): Promise<void> {
 
   const reclaimed = held === undefined || held.provisional === true ? await deps.readopt() : undefined
   if (reclaimed !== undefined) {
+    // Before any await: what is spooled at this point came in under the name just given up.
+    if (reclaimed !== held?.name) carrySpooledMail(codexThreadSpoolDir(process.pid))
     await holdReclaimed(deps, reclaimed, { ...(held ?? freshRegistration(hostPid)), sessionId })
     return deps.onRegistered(reclaimed)
   }
