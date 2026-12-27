@@ -104,6 +104,11 @@ export class ToolHandler {
     this.registeredName ??= name
   }
 
+  /** CC-1765: the broker holds this session under `name` now, which replaces a derived one. */
+  adoptRegistered(name: string): void {
+    this.registeredName = name
+  }
+
   /** The name this session is registered under, as far as this process knows. */
   name(): string | null {
     return this.registeredName

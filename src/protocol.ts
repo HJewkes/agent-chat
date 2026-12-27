@@ -325,7 +325,10 @@ export const HUMAN = 'human'
 /** CC-894: the `source` on an automated `account_move`, and the requester its move is recorded under. */
 export const ACCOUNT_MOVE_GUARD = 'guard'
 export const ACCOUNT_GUARD = 'account-guard'
-/** A Codex host's synthetic session id, `codex:<hostPid>@<host>`, names no Claude transcript (CC-1508). */
+/**
+ * A Codex session id names no Claude transcript (CC-1508). It is `codex:<hostPid>@<host>` under `codex run`,
+ * else `codex:<threadId>` once the thread is known and `codex:<hostPid>.<mcpPid>@<host>` before (CC-1765).
+ */
 export const CODEX_SESSION_PREFIX = 'codex:'
 
 export const isCodexSessionId = (sessionId: string): boolean => sessionId.startsWith(CODEX_SESSION_PREFIX)

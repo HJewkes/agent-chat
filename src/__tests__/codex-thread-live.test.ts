@@ -1,0 +1,215 @@
+import { spawn } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { Client } from '@modelcontextprotocol/sdk/client/index.js'
+import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
+import { BrokerClient } from '../client/broker-client.js'
+import type { ServerMessage } from '../protocol.js'
+import { CODEX_KEEP_ENV } from '../server/inbox-spool.js'
+import { reapBroker } from './broker-harness.js'
+
+/**
+ * CC-1765: several Codex threads on one Codex process, each with its own agent-chat MCP server.
+ * This test process stands in for that Codex, so every server it starts shares one host pid. Runs the
+ * built server against a scratch broker. Each test names the mutation it catches; every id is made up.
+ */
+
+const CLI = path.resolve(import.meta.dirname, '../../dist/cli.js')
+const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'ac-codex-thread-'))
+// Not os.tmpdir(): a spawned agent's lies under .cache, where no name is derived (CC-1678).
+const WORK = fs.realpathSync(fs.mkdtempSync('/tmp/ac-codex-work-'))
+const threadId = (n: number): string => `01a00000-0000-7000-8000-00000000000${n}`
+
+interface CodexThread {
+  pid: number
+  call: (tool: string, args?: Record<string, unknown>, thread?: string) => Promise<string>
+  close: () => Promise<void>
+}
+
+let broker: BrokerClient
+const running: CodexThread[] = []
+
+async function startServer(env: Record<string, string> = {}): Promise<CodexThread> {
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [CLI, 'mcp'],
+    cwd: WORK,
+    env: { ...(process.env as Record<string, string>), AGENT_CHAT_HOST: 'codex', ...env },
+  })
+  const client = new Client({ name: 'codex-stand-in', version: '0.0.0' })
+  await client.connect(transport)
+  const pid = transport.pid as number
+  const thread: CodexThread = {
+    pid,
+    call: async (tool, args = {}, id) => {
+      const _meta = id === undefined ? {} : { _meta: { threadId: id } }
+      const result = await client.callTool({ name: tool, arguments: args, ..._meta })
+      return JSON.stringify(result.content)
+    },
+    close: async () => {
+      await client.close()
+      await vi.waitFor(() => expect(isAlive(pid)).toBe(false), { timeout: 5_000 })
+    },
+  }
+  running.push(thread)
+  return thread
+}
+
+const isAlive = (pid: number): boolean => {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch {
+    return false
+  }
+}
+
+const sessions = async () =>
+  ((await broker.request({ t: 'list' }, 'list_result')) as Extract<ServerMessage, { t: 'list_result' }>)
+    .sessions
+
+const identities = async () =>
+  ((await broker.request({ t: 'agents' }, 'agents_result')) as Extract<ServerMessage, { t: 'agents_result' }>)
+    .agents
+
+const spooled = (root: string, pid: number): string[] => {
+  const dir = path.join(HOME, root, String(pid), 'inbox')
+  if (!fs.existsSync(dir)) return []
+  return fs
+    .readdirSync(dir)
+    .filter(name => name.endsWith('.json'))
+    .map(name => (JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')) as { text: string }).text)
+}
+
+const send = (to: string, text: string) => broker.request({ t: 'send', to, text }, 'send_result')
+
+beforeAll(async () => {
+  process.env.AGENT_CHAT_HOME = HOME
+  spawn(process.execPath, [CLI, 'broker'], {
+    env: { ...process.env },
+    detached: true,
+    stdio: 'ignore',
+  }).unref()
+  await vi.waitFor(() => expect(fs.existsSync(path.join(HOME, 'chat.sock'))).toBe(true), { timeout: 10_000 })
+  broker = new BrokerClient(() => undefined, undefined, undefined, undefined, undefined, { autoStart: false })
+  await broker.connect()
+  await broker.request(
+    { t: 'register', name: 'peer', workingOn: 'test', cwd: HOME, pid: process.pid },
+    'register_result',
+  )
+}, 20_000)
+
+afterEach(async () => {
+  for (const thread of running.splice(0)) if (isAlive(thread.pid)) await thread.close()
+})
+
+afterAll(async () => {
+  broker.close()
+  await reapBroker(HOME)
+  for (const dir of [HOME, WORK]) fs.rmSync(dir, { recursive: true, force: true })
+})
+
+describe('two threads of one Codex process', () => {
+  it('spool apart, and the exit of one leaves the records of the other', async () => {
+    // Catches: keying the spool on hostPid, and an exit handler that removes a shared host directory.
+    const one = await startServer()
+    const two = await startServer()
+    await one.call('chat_register', { name: 'cx-one' }, threadId(1))
+    await two.call('chat_register', { name: 'cx-two' }, threadId(2))
+
+    await send('cx-one', 'for one')
+    await send('cx-two', 'for two')
+
+    await expect.poll(() => spooled('codex-threads', one.pid)).toEqual(['for one'])
+    await expect.poll(() => spooled('codex-threads', two.pid)).toEqual(['for two'])
+    await two.close()
+    expect(fs.existsSync(path.join(HOME, 'codex-threads', String(two.pid)))).toBe(false)
+    expect(spooled('codex-threads', one.pid)).toEqual(['for one'])
+  })
+
+  it('are all on the roster before any of them has made a tool call', async () => {
+    // Catches: disambiguating a derived name by the shared host pid, which leaves the third unregistered.
+    const pids = [await startServer(), await startServer(), await startServer()].map(thread => thread.pid)
+
+    const rows = (await sessions()).filter(session => session.cwd === WORK)
+
+    expect(rows).toHaveLength(pids.length)
+    expect(new Set(rows.map(row => row.name)).size).toBe(pids.length)
+  })
+})
+
+describe('the identity of a Codex thread', () => {
+  it('is the thread id from the first tool call on, with no other identity left behind', async () => {
+    // Catches: a tool that runs before the binding, and a stand-in id that mints a row nothing detaches.
+    const before = (await identities()).length
+    const thread = await startServer()
+
+    await thread.call('chat_register', { name: 'cx-bound' }, threadId(3))
+
+    const added = await identities()
+    expect(added.length - before).toBe(1)
+    expect(added.find(agent => agent.name === 'cx-bound')?.sessionId).toBe(`codex:${threadId(3)}`)
+  })
+
+  it('brings the chosen name back when the thread is reloaded', async () => {
+    // Catches: dropping the readopt on binding, which leaves the thread under a derived name.
+    const first = await startServer()
+    await first.call('chat_register', { name: 'cx-scout' }, threadId(4))
+    await first.close()
+    await expect.poll(async () => (await sessions()).some(s => s.name === 'cx-scout')).toBe(false)
+
+    const second = await startServer()
+    await second.call('chat_list', {}, threadId(4))
+
+    const back = (await sessions()).filter(session => session.cwd === WORK)
+    expect(back.map(session => session.name)).toEqual(['cx-scout'])
+    expect(back[0]?.provisional).toBeUndefined()
+  })
+
+  it('still reads, in its first call, what came in under the derived name before the reload was bound', async () => {
+    // Catches: a reclaim that strands mail keyed on the derived name, which then blocks every Stop.
+    const first = await startServer()
+    await first.call('chat_register', { name: 'cx-mail' }, threadId(6))
+    await send('cx-mail', 'sent to the chosen name')
+    await first.close()
+    await expect.poll(async () => (await sessions()).some(s => s.name === 'cx-mail')).toBe(false)
+    const second = await startServer()
+    const derived = (await sessions()).find(session => session.cwd === WORK)?.name as string
+    await send(derived, 'sent to the derived name')
+    await expect.poll(() => spooled('codex-threads', second.pid)).toEqual(['sent to the derived name'])
+
+    const inbox = await second.call('chat_inbox', {}, threadId(6))
+
+    expect((await sessions()).filter(s => s.cwd === WORK).map(s => s.name)).toEqual(['cx-mail'])
+    expect(inbox).toContain('sent to the derived name')
+    expect(inbox).toContain('sent to the chosen name')
+    expect(spooled('codex-threads', second.pid)).toEqual([])
+  })
+
+  it('ignores a thread id that is not a UUID', async () => {
+    // Catches: taking any string from _meta as an identity.
+    const thread = await startServer()
+
+    await thread.call('chat_register', { name: 'cx-odd' }, '../not-a-thread')
+
+    const odd = (await identities()).find(agent => agent.name === 'cx-odd')
+    expect(odd?.sessionId).toBe(`codex:${process.pid}.${thread.pid}@${os.hostname()}`)
+  })
+})
+
+describe('a Codex under `codex run`', () => {
+  it('keeps the pid-keyed directory and session id, whatever thread its calls name', async () => {
+    // Catches: applying the per-thread key to a supervised session, whose supervisor watches the pid key.
+    const supervised = await startServer({ AGENT_CHAT_NAME: 'cx-run', [CODEX_KEEP_ENV]: 'cx-run' })
+    await supervised.call('chat_list', {}, threadId(5))
+
+    await send('cx-run', 'for the supervisor')
+
+    await expect.poll(() => spooled('codex-hosts', process.pid)).toEqual(['for the supervisor'])
+    expect(fs.existsSync(path.join(HOME, 'codex-threads', String(supervised.pid)))).toBe(false)
+    const identity = (await identities()).find(agent => agent.name === 'cx-run')
+    expect(identity?.sessionId).toBe(`codex:${process.pid}@${os.hostname()}`)
+  })
+})

@@ -15,6 +15,7 @@ import {
   registerProvisionally,
   requestedCodexName,
 } from '../server/index.js'
+import { CODEX_KEEP_ENV } from '../server/inbox-spool.js'
 import { ToolHandler } from '../server/tools.js'
 import { Registry } from '../broker/registry.js'
 import type { BrokerClient } from '../client/broker-client.js'
@@ -195,6 +196,10 @@ describe('one identity for every reader', () => {
   it('resolves the Codex id in hostIdentity itself, ignoring an inherited Claude id', () => {
     expect(hostIdentity(inherited, 4321, () => 'codex')).toEqual({
       hostPid: 4321,
+      sessionId: `codex:4321.${process.pid}@${os.hostname()}`,
+    })
+    expect(hostIdentity({ ...inherited, [CODEX_KEEP_ENV]: 'scout' }, 4321, () => 'codex')).toEqual({
+      hostPid: 4321,
       sessionId: `codex:4321@${os.hostname()}`,
     })
     expect(hostIdentity(inherited, 4321, () => 'claude')).toEqual({
@@ -235,7 +240,7 @@ describe('chat_register under Codex', () => {
 
     expect(frames[0]).toMatchObject({
       t: 'register',
-      sessionId: `codex:${process.ppid}@${os.hostname()}`,
+      sessionId: `codex:${process.ppid}.${process.pid}@${os.hostname()}`,
       declared: { role: 'implementer', harness: 'codex' },
     })
     expect(frames[0]).not.toHaveProperty('harness')

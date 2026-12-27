@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process'
+import { EventEmitter } from 'node:events'
 import nodeFs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -6,7 +7,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { markSuperseded } from '../agents/launch-files.js'
 import { codexInboxHookOutput, codexNotice } from '../cli/verbs/inbox-hook.js'
 import { peekInbox, type PeekFs } from '../inbox-spool/drain.js'
-import { codexInboxSpoolDir, spoolRecord, type SpoolRecord } from '../server/inbox-spool.js'
+import { adoptCodexThread } from '../server/codex-thread.js'
+import {
+  codexInboxSpoolDir,
+  codexThreadSpoolDir,
+  spoolRecord,
+  type SpoolRecord,
+} from '../server/inbox-spool.js'
 
 /**
  * CC-1510: the Codex hook prints a notice, never a body, since Codex puts hook
@@ -96,6 +103,18 @@ describe('inbox-hook --host codex notice', () => {
 
     // Assert: catches a spool keyed on the hook's own pid.
     expect(out).toContain('1 message waiting')
+  })
+})
+
+describe('inbox-hook --host codex without `codex run`', () => {
+  it('reads the spool of the thread server its Codex started', () => {
+    // Arrange
+    adoptCodexThread(HOST_PID, new EventEmitter())
+    spoolRecord(codexThreadSpoolDir(process.pid), direct('m-1'))
+
+    // Act and assert: catches a hook that only looks under the Codex pid (CC-1765).
+    expect(contextOf(hook('post'))).toContain('1 message waiting, from scout')
+    expect(hook('stop', STOP)).toContain('1 message waiting')
   })
 })
 

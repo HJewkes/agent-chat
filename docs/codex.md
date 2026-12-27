@@ -4,19 +4,47 @@ Codex starts agent-chat's MCP server the way Claude Code does, but it renders no
 push. What has shipped:
 
 - **S1.** The server detects a Codex host (`AGENT_CHAT_HOST=codex`, or a parent process
-  named `codex`), registers it as `codex:<hostPid>@<host>`, and serves instructions that
-  make no `<channel>` claim.
-- **S2.** Every push to a Codex host is also written to a spool keyed on the Codex pid,
-  `<state>/codex-hosts/<hostPid>/inbox`. `chat_inbox` clears what it returns, and the
-  directory goes when the server exits (under `codex run`, its records move first; see S4).
+  named `codex`), registers it under a Codex session id (below), and serves instructions
+  that make no `<channel>` claim.
+- **S2.** Every push to a Codex host is also written to a spool (below). `chat_inbox`
+  clears what it returns, and the directory goes when the server exits (under `codex run`,
+  its records move first; see S4).
 - **S3.** A hook that tells the model what waits in that spool (below).
 - **S4.** `agent-chat codex run`, a supervisor that delivers that spool into the thread,
   waking an idle session (below).
 
+## One identity and one spool per thread
+
+One Codex process can serve several threads, and it starts one agent-chat MCP server for
+each. What keys a session depends on whether `agent-chat codex run` supervises it:
+
+| Session           | Session id               | Spool                                  |
+| ----------------- | ------------------------ | -------------------------------------- |
+| Under `codex run` | `codex:<hostPid>@<host>` | `<state>/codex-hosts/<hostPid>/inbox`  |
+| Any other Codex   | `codex:<threadId>`       | `<state>/codex-threads/<mcpPid>/inbox` |
+
+For a Codex that `codex run` does not supervise (CC-1765):
+
+- **The first agent-chat tool call names the thread.** Codex sends the thread id with every
+  tool call and nowhere earlier. The server registers under it before the tool runs. Until
+  then the session is reachable under a name derived from its directory, and the broker
+  keeps no durable identity for it.
+- **A reloaded thread gets its name back** at that first call, if no other session holds it.
+  Mail that came in under the derived name before then stays in the spool, because the broker
+  keys an inbox on the current name. `chat_inbox` returns that mail once, ahead of the
+  reclaimed name's own inbox, and clears it.
+- **The spool belongs to one server process.** One thread's exit leaves the others' records
+  alone. A server that was killed leaves its directory, and the next one to start clears it.
+  Undelivered messages stay in the broker, where `chat_inbox` finds those sent to the name
+  the session holds now.
+- **Nothing is delivered into the thread yet.** Read messages with `chat_inbox`, or add the
+  S3 hook.
+
 ## S3: the inbox notice hook
 
-`agent-chat inbox-hook --host codex <post|prompt|stop>` reads the spool of its parent
-process, which is the Codex process that runs the hook.
+`agent-chat inbox-hook --host codex <post|prompt|stop>` reads the spool that belongs to its
+parent process, which is the Codex process that runs the hook. If that Codex has several
+thread servers, it reads the one whose thread is the hook's `session_id`.
 
 - **A notice, never a body.** Codex puts hook context in the developer role, which ranks
   above the user, so peer text must not go there. The hook prints the count, the senders
@@ -58,9 +86,10 @@ timeout = 10
 Limits:
 
 - An idle session is not woken. The hook covers a busy session and its turn end only.
-- A multi-thread app-server host, such as the desktop daemon, shares one Codex pid across
-  its threads, so this spool key is ambiguous there. Use `chat_inbox` on such a host.
-- The pid key holds only if the hook command runs as a direct child of Codex. A wrapper
+- On a multi-thread app-server host, such as the desktop daemon, a thread gets no notice
+  until its first agent-chat tool call, because its spool cannot be told from the others'
+  before that. That `session_id` equals the thread id there is UNVERIFIED on a live Codex.
+- The pid match holds only if the hook command runs as a direct child of Codex. A wrapper
   script that forks instead of `exec`ing breaks it.
 
 ## S4: `agent-chat codex run`

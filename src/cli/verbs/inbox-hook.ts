@@ -4,7 +4,8 @@ import { EventLog } from '../../broker/event-log.js'
 import type { AppendInput } from '../../broker/event-store.js'
 import { drainInbox, peekInbox, releaseClaims, type DrainDeps, type PeekFs } from '../../inbox-spool/drain.js'
 import { AGENT_ID_ENV } from '../../launch-identity.js'
-import { codexInboxSpoolDir, inboxSpoolDir } from '../../server/inbox-spool.js'
+import { codexSpoolDirs } from '../../server/codex-thread.js'
+import { inboxSpoolDir } from '../../server/inbox-spool.js'
 import { readStdin } from './permission-hook.js'
 
 /** CC-1455: where a print-mode (`claude -p`) session sees the pushes Claude Code dropped. */
@@ -121,7 +122,10 @@ export function codexInboxHookOutput(phase: string, raw: string, deps: CodexHook
   const agentId = (deps.env ?? process.env)[AGENT_ID_ENV]
   if (!isPhase(phase) || (agentId && fs.existsSync(supersededMarkerPath(agentId)))) return ''
   if (phase === 'stop' && stopHookActive(raw)) return ''
-  const { senders, fresh } = peekInbox(codexInboxSpoolDir(deps.hostPid ?? process.ppid), deps.fs)
+  const dirs = codexSpoolDirs(deps.hostPid ?? process.ppid, hookPayload(raw).session_id)
+  const peeked = dirs.map(dir => peekInbox(dir, deps.fs))
+  const senders = peeked.flatMap(peek => peek.senders)
+  const fresh = peeked.reduce((sum, peek) => sum + peek.fresh, 0)
   if (phase === 'stop' ? senders.length === 0 : fresh === 0) return ''
   return hookOutput(phase, codexNotice(senders))
 }

@@ -4,6 +4,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { LAUNCHER_PID_ENV } from '../agents/launcher.js'
 import { CODEX_SESSION_PREFIX, isCodexSessionId } from '../protocol.js'
+import { codexKeepName } from './inbox-spool.js'
 
 /**
  * What this process knows about the Claude Code session it belongs to, without
@@ -71,20 +72,51 @@ export interface SessionHost extends HostIdentity {
   harness: Harness
 }
 
+/** The MCP server of an unsupervised Codex, and its thread once a tool call has named it (CC-1765). */
+export interface CodexServer {
+  mcpPid: number
+  threadId?: string | undefined
+}
+
 /**
  * The identity a session registers and readopts under.
  *
  * Under Codex any `CLAUDE_CODE_SESSION_ID` was inherited from a Claude Code
- * session that started it, so it is never this session's; the id is minted from
- * the Codex process instead, which every MCP child and hook of it can compute.
+ * session that started it, so it is never this session's. `codex run` owns one
+ * thread per Codex process, so its id is minted from that process. Without
+ * `codex run` several threads can share the process, and `server` tells them apart.
  */
-export function sessionHost(harness: Harness, identity: HostIdentity, machine: string): SessionHost {
+export function sessionHost(
+  harness: Harness,
+  identity: HostIdentity,
+  machine: string,
+  server?: CodexServer,
+): SessionHost {
   if (harness === 'claude-code') return { harness, ...identity }
   const { hostPid } = identity
-  return hostPid === undefined
-    ? { harness }
-    : { harness, hostPid, sessionId: `${CODEX_SESSION_PREFIX}${hostPid}@${machine}` }
+  const host = hostPid === undefined ? {} : { hostPid }
+  if (server?.threadId !== undefined)
+    return { harness, ...host, sessionId: codexThreadSessionId(server.threadId) }
+  if (hostPid === undefined) return { harness }
+  const key = server === undefined ? `${hostPid}` : `${hostPid}.${server.mcpPid}`
+  return { harness, hostPid, sessionId: `${CODEX_SESSION_PREFIX}${key}@${machine}` }
 }
+
+export const codexThreadSessionId = (threadId: string): string => `${CODEX_SESSION_PREFIX}${threadId}`
+
+/** An id that stands in until the thread is known. Nothing can reclaim it once its server is gone. */
+export const isStandInSessionId = (sessionId: string): boolean => /^codex:\d+\.\d+@/.test(sessionId)
+
+let boundThread: string | undefined
+
+/** Make `threadId` the identity of every later reader in this process; undefined unbinds it. */
+export function setCodexThread(threadId: string | undefined): void {
+  boundThread = threadId
+}
+
+/** Only `codex run` sets the keep name, so without it no supervisor owns this Codex. */
+export const isUnsupervisedCodex = (harness: Harness, env: NodeJS.ProcessEnv): boolean =>
+  harness === 'codex' && codexKeepName(env) === undefined
 
 /** `/proc` first, since it costs no process; `ps` for macOS. */
 export function commOf(pid: number): string | undefined {
@@ -118,7 +150,11 @@ export function currentSessionHost(
 ): SessionHost {
   const identity = environmentIdentity(env, ppid)
   const comm = identity.hostPid === undefined ? undefined : parentComm(identity.hostPid)
-  return sessionHost(detectHarness(env, comm), identity, os.hostname())
+  const harness = detectHarness(env, comm)
+  const server = isUnsupervisedCodex(harness, env)
+    ? { mcpPid: process.pid, threadId: boundThread }
+    : undefined
+  return sessionHost(harness, identity, os.hostname(), server)
 }
 
 /** The parent of a live process does not change its name, so one read per pid is enough. */
