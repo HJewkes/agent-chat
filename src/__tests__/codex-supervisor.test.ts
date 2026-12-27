@@ -4,14 +4,9 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { Command } from 'commander'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import {
-  addCodexCommands,
-  mcpOverrides,
-  parseName,
-  recordDelivered,
-  reportWakeCapped,
-} from '../cli/verbs/codex-run.js'
+import { addCodexCommands, mcpOverrides, parseName, reportWakeCapped } from '../cli/verbs/codex-run.js'
 import type { AppendInput } from '../broker/event-store.js'
+import { recordDelivered } from '../codex/delivery-receipt.js'
 import { startCodexAppServer, type CodexAppServer } from '../codex/app-server-client.js'
 import {
   DeliveryLoop,

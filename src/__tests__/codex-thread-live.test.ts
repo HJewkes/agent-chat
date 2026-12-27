@@ -2,13 +2,17 @@ import { spawn } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { Client } from '@modelcontextprotocol/sdk/client/index.js'
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { codexInboxHookOutput } from '../cli/verbs/inbox-hook.js'
 import { BrokerClient } from '../client/broker-client.js'
+import { PEER_HEADER } from '../codex/supervisor.js'
 import type { ServerMessage } from '../protocol.js'
 import { CODEX_KEEP_ENV } from '../server/inbox-spool.js'
 import { reapBroker } from './broker-harness.js'
+import { codexStandIn } from './codex-stand-in.js'
 
 /**
  * CC-1765: several Codex threads on one Codex process, each with its own agent-chat MCP server.
@@ -20,6 +24,8 @@ const CLI = path.resolve(import.meta.dirname, '../../dist/cli.js')
 const HOME = fs.mkdtempSync(path.join(os.tmpdir(), 'ac-codex-thread-'))
 // Not os.tmpdir(): a spawned agent's lies under .cache, where no name is derived (CC-1678).
 const WORK = fs.realpathSync(fs.mkdtempSync('/tmp/ac-codex-work-'))
+// Every server finds this on PATH, so no test reaches a real Codex.
+const codex = codexStandIn(WORK)
 const threadId = (n: number): string => `01a00000-0000-7000-8000-00000000000${n}`
 
 interface CodexThread {
@@ -36,7 +42,7 @@ async function startServer(env: Record<string, string> = {}): Promise<CodexThrea
     command: process.execPath,
     args: [CLI, 'mcp'],
     cwd: WORK,
-    env: { ...(process.env as Record<string, string>), AGENT_CHAT_HOST: 'codex', ...env },
+    env: { ...(process.env as Record<string, string>), PATH: codex.path, AGENT_CHAT_HOST: 'codex', ...env },
   })
   const client = new Client({ name: 'codex-stand-in', version: '0.0.0' })
   await client.connect(transport)
@@ -83,6 +89,25 @@ const spooled = (root: string, pid: number): string[] => {
     .map(name => (JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')) as { text: string }).text)
 }
 
+const receipts = (ref: string): { actor: string; mode: string }[] => {
+  const db = new DatabaseSync(path.join(HOME, 'events.db'), { readOnly: true })
+  try {
+    return db
+      .prepare(
+        `SELECT actor, json_extract(meta, '$.mode') AS mode FROM events
+         WHERE ref = ? AND kind = 'delivered_to_thread'`,
+      )
+      .all(ref)
+      .map(row => ({ ...row })) as { actor: string; mode: string }[]
+  } finally {
+    db.close()
+  }
+}
+
+/** Longer than the debounce and one run of the stand-in, so a wrong delivery would have shown. */
+const PAST_DEBOUNCE_MS = 1_200
+const pause = (ms: number): Promise<void> => new Promise(resolve => setTimeout(resolve, ms))
+
 const send = (to: string, text: string) => broker.request({ t: 'send', to, text }, 'send_result')
 
 beforeAll(async () => {
@@ -101,7 +126,11 @@ beforeAll(async () => {
   )
 }, 20_000)
 
+// By default the queue refuses, so what a test sends stays in the spool where it can be seen.
+beforeEach(() => codex.mode('refuse'))
+
 afterEach(async () => {
+  codex.clear()
   for (const thread of running.splice(0)) if (isAlive(thread.pid)) await thread.close()
 })
 
@@ -126,7 +155,7 @@ describe('two threads of one Codex process', () => {
     await expect.poll(() => spooled('codex-threads', two.pid)).toEqual(['for two'])
     await two.close()
     expect(fs.existsSync(path.join(HOME, 'codex-threads', String(two.pid)))).toBe(false)
-    expect(spooled('codex-threads', one.pid)).toEqual(['for one'])
+    await expect.poll(() => spooled('codex-threads', one.pid)).toEqual(['for one'])
   })
 
   it('are all on the roster before any of them has made a tool call', async () => {
@@ -199,15 +228,104 @@ describe('the identity of a Codex thread', () => {
   })
 })
 
+describe('delivery by `codex queue`', () => {
+  it('sends each thread its own messages, under the peer header and with a receipt', async () => {
+    // Catches: a delivery that is not wired to the push, and one queued to the other thread.
+    codex.mode('accept')
+    const one = await startServer()
+    const two = await startServer()
+    await one.call('chat_register', { name: 'cx-q-one' }, threadId(1))
+    await two.call('chat_register', { name: 'cx-q-two' }, threadId(2))
+    // Past the run that each call starts, so only the push can deliver what follows.
+    await pause(PAST_DEBOUNCE_MS)
+
+    await send('cx-q-one', 'for one')
+    await send('cx-q-two', 'for two')
+
+    await expect.poll(() => codex.calls().length, { timeout: 5_000 }).toBe(2)
+    const byThread = new Map(codex.calls().map(call => [call.thread, call.message]))
+    expect(byThread.get(threadId(1))).toContain('for one')
+    expect(byThread.get(threadId(2))).toContain('for two')
+    for (const message of byThread.values()) expect(message.startsWith(PEER_HEADER)).toBe(true)
+    await expect.poll(() => receipts(threadId(1))).toEqual([{ actor: 'cx-q-one', mode: 'queue' }])
+  })
+
+  it('runs nothing before the first tool call, which then releases what waited', async () => {
+    // Catches: queueing without a thread id, and a binding that does not flush.
+    codex.mode('accept')
+    const thread = await startServer()
+    const derived = (await sessions()).find(session => session.cwd === WORK)?.name as string
+    await send(derived, 'sent before the first call')
+    await expect.poll(() => spooled('codex-threads', thread.pid)).toEqual(['sent before the first call'])
+    await pause(PAST_DEBOUNCE_MS)
+    expect(codex.calls()).toEqual([])
+
+    await thread.call('chat_list', {}, threadId(7))
+
+    await expect.poll(() => codex.calls().map(call => call.thread), { timeout: 5_000 }).toEqual([threadId(7)])
+  })
+
+  it('is not announced by the hook as well, unless the queue refuses', async () => {
+    // Catches: a hook that speaks for a message on its way, and one that stays silent when nothing delivers.
+    const hook = (): string =>
+      codexInboxHookOutput('stop', JSON.stringify({ session_id: threadId(9) }), {
+        env: {},
+        hostPid: process.pid,
+      })
+    codex.mode('accept')
+    const thread = await startServer()
+    await thread.call('chat_register', { name: 'cx-q-hook' }, threadId(9))
+    await send('cx-q-hook', 'on its way')
+    await expect.poll(() => spooled('codex-threads', thread.pid), { interval: 10 }).toEqual(['on its way'])
+    expect(hook()).toBe('')
+    await expect.poll(() => codex.calls().length, { timeout: 5_000 }).toBe(1)
+
+    codex.mode('refuse')
+    await send('cx-q-hook', 'refused at first')
+    await expect.poll(hook, { timeout: 5_000 }).toContain('1 message waiting')
+    codex.mode('accept')
+    await thread.call('chat_list', {}, threadId(9))
+
+    await expect.poll(() => codex.calls().length, { timeout: 5_000 }).toBe(2)
+    expect(codex.calls()[1]?.message).toContain('refused at first')
+    expect(codex.calls()[1]?.message).not.toContain('on its way')
+    expect(hook()).toBe('')
+  })
+
+  it('leaves mail from a name given up to chat_inbox when that call reads it first', async () => {
+    // Catches: carried mail that chat_inbox returned and the queue then delivers again.
+    codex.mode('accept')
+    const first = await startServer()
+    await first.call('chat_register', { name: 'cx-q-mail' }, threadId(8))
+    await first.close()
+    await expect.poll(async () => (await sessions()).some(s => s.name === 'cx-q-mail')).toBe(false)
+    const second = await startServer()
+    const derived = (await sessions()).find(session => session.cwd === WORK)?.name as string
+    await send(derived, 'sent to the derived name')
+    await expect.poll(() => spooled('codex-threads', second.pid)).toHaveLength(1)
+
+    const inbox = await second.call('chat_inbox', {}, threadId(8))
+    await pause(PAST_DEBOUNCE_MS)
+
+    expect(inbox).toContain('sent to the derived name')
+    expect(codex.calls()).toEqual([])
+  })
+})
+
 describe('a Codex under `codex run`', () => {
   it('keeps the pid-keyed directory and session id, whatever thread its calls name', async () => {
     // Catches: applying the per-thread key to a supervised session, whose supervisor watches the pid key.
     const supervised = await startServer({ AGENT_CHAT_NAME: 'cx-run', [CODEX_KEEP_ENV]: 'cx-run' })
+    codex.mode('accept')
     await supervised.call('chat_list', {}, threadId(5))
 
     await send('cx-run', 'for the supervisor')
 
     await expect.poll(() => spooled('codex-hosts', process.pid)).toEqual(['for the supervisor'])
+    await pause(PAST_DEBOUNCE_MS)
+    // Catches: a second deliverer on the supervisor's spool.
+    expect(codex.calls()).toEqual([])
+    expect(spooled('codex-hosts', process.pid)).toEqual(['for the supervisor'])
     expect(fs.existsSync(path.join(HOME, 'codex-threads', String(supervised.pid)))).toBe(false)
     const identity = (await identities()).find(agent => agent.name === 'cx-run')
     expect(identity?.sessionId).toBe(`codex:${process.pid}@${os.hostname()}`)

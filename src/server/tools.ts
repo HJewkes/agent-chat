@@ -94,6 +94,7 @@ export class ToolHandler {
     private readonly contextHint?: () => string | undefined,
     /** CC-1455, CC-1509: the spool this server writes for a print-mode or Codex host, if it spools. */
     private readonly inboxSpool?: string,
+    private readonly queue?: ToolContext['queue'],
   ) {
     this.registeredName = spawnedName ?? readoptedName ?? null
     this.nameIsFixed = spawnedName !== undefined
@@ -122,6 +123,7 @@ export class ToolHandler {
       registeredName: this.registeredName,
       ...(this.contextHint ? { contextHint: this.contextHint } : {}),
       ...(this.inboxSpool === undefined ? {} : { inboxSpool: this.inboxSpool }),
+      ...(this.queue === undefined ? {} : { queue: this.queue }),
       session: {
         name: () => this.registeredName,
         fixed: this.nameIsFixed,

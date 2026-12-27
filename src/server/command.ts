@@ -8,6 +8,7 @@ import {
 } from '@titan-design/registry'
 import { z } from 'zod'
 import type { BrokerClient } from '../client/broker-client.js'
+import type { QueueDelivery } from '../codex/queue-delivery.js'
 import {
   DECLARED_MAX_BYTES,
   DECLARED_MAX_KEYS,
@@ -32,6 +33,8 @@ export interface ToolContext extends BaseContext {
   contextHint?: () => string | undefined
   /** CC-1455: this print-mode session's inbox spool, which chat_inbox clears of what it returned. */
   inboxSpool?: string
+  /** CC-1765: what delivers that spool into this Codex thread, and so which bodies chat_inbox leaves to it. */
+  queue?: Pick<QueueDelivery, 'settle'>
 }
 
 /** A tool answers with the text the model reads; a refusal is returned, only a failure throws. */

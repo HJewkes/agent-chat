@@ -9,7 +9,7 @@ import type { SpoolRecord } from './inbox-spool.js'
  * can still read. The records stay in the spool, marked, until `chat_inbox` returns them.
  */
 
-interface SpoolFile {
+export interface SpoolFile {
   file: string
   record: SpoolRecord
 }
@@ -23,7 +23,7 @@ function readRecord(file: string): SpoolFile[] {
 }
 
 /** Oldest first, since a record's file name leads with its arrival time. */
-function spoolFiles(dir: string): SpoolFile[] {
+export function spoolFiles(dir: string): SpoolFile[] {
   try {
     return fs
       .readdirSync(dir)

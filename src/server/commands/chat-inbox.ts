@@ -9,8 +9,13 @@ import { clearSpooled } from '../inbox-spool.js'
 /** Upper bound on a replay request, so one tool call cannot flood a session's context. */
 const INBOX_MAX = 50
 
-function formatRows(messages: DeliveredMessage[]): string {
+/** CC-1765: the body reaches this thread by `codex queue`, so here it is named and not repeated. */
+const queuedRow = (m: DeliveredMessage): string =>
+  `- [${m.msgId}] from ${m.from}: arrives as its own turn; use after to read it now`
+
+function formatRows(messages: DeliveredMessage[], queued: ReadonlySet<string> = new Set()): string {
   const rows = messages.map(m => {
+    if (queued.has(m.msgId)) return queuedRow(m)
     const tags = [
       m.shown ? 'shown' : null,
       m.broadcast ? 'broadcast' : null,
@@ -30,9 +35,9 @@ function formatRows(messages: DeliveredMessage[]): string {
   return rows.join('\n')
 }
 
-function formatInbox(messages: DeliveredMessage[], after?: string): string {
+function formatInbox(messages: DeliveredMessage[], queued: ReadonlySet<string>, after?: string): string {
   if (messages.length === 0) return after ? `No messages after ${after}.` : 'No messages yet.'
-  return `${after ? 'Messages' : 'Recent messages'}:\n${formatRows(messages)}`
+  return `${after ? 'Messages' : 'Recent messages'}:\n${formatRows(messages, queued)}`
 }
 
 /** CC-1765: these ids belong to the former name's inbox, so the broker refuses them as `after`. */
@@ -70,14 +75,12 @@ export const chatInbox = defineTool({
     )) as Extract<ServerMessage, { t: 'inbox_result' }>
     if (res.error) throw new Error(res.error)
     // CC-1455: what the model just read here, its inbox hook must not show it again.
-    if (ctx.inboxSpool !== undefined)
-      clearSpooled(
-        ctx.inboxSpool,
-        res.messages.map(m => m.msgId),
-      )
+    const msgIds = res.messages.map(m => m.msgId)
+    if (ctx.inboxSpool !== undefined && ctx.queue === undefined) clearSpooled(ctx.inboxSpool, msgIds)
+    const queued = ctx.queue?.settle(msgIds, after !== undefined) ?? new Set<string>()
     // After the clear, so a message the broker returned is not repeated as carried.
     const carried = ctx.inboxSpool === undefined ? undefined : takeCarriedMail(ctx.inboxSpool, rows)
-    const text = `${carried?.messages.length ? formatCarried(carried) : ''}${formatInbox(res.messages, after)}`
+    const text = `${carried?.messages.length ? formatCarried(carried) : ''}${formatInbox(res.messages, queued, after)}`
     const last = res.messages.at(-1)
     const body =
       res.truncated && last

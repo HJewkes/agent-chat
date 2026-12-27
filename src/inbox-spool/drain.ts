@@ -25,6 +25,8 @@ export interface DrainDeps {
   isAlive?: (pid: number) => boolean
   /** Characters of rendered blocks one drain may print. */
   budget?: number
+  /** Characters of one message's text kept before it is cut; the hook's limit by default. */
+  textCap?: number
 }
 
 export interface Drained {
@@ -32,6 +34,8 @@ export interface Drained {
   msgIds: string[]
   /** CC-1680: delivery time by msgId, for the records that carry one. */
   sentAt: Record<string, number>
+  /** The records behind `blocks`, in the same order. */
+  records: SpoolRecord[]
   /** The claimed files, deleted by `releaseClaims` once the output was written. */
   claimed: string[]
 }
@@ -62,13 +66,13 @@ const escapeAttr = (value: string): string =>
 /** A peer's text cannot close the tag and open a forged one. */
 const neutralizeTags = (text: string): string => text.replace(/<(\/?channel)/gi, '&lt;$1')
 
-export function renderBlock(record: SpoolRecord): string {
+export function renderBlock(record: SpoolRecord, textCap = TEXT_CAP): string {
   const attrs = Object.entries({ source: 'agent-chat', ...record.meta })
     .map(([key, value]) => `${key}="${escapeAttr(value)}"`)
     .join(' ')
   const text =
-    record.text.length > TEXT_CAP
-      ? `${record.text.slice(0, TEXT_CAP)}… (truncated; full text: chat_inbox)`
+    record.text.length > textCap
+      ? `${record.text.slice(0, textCap)}… (truncated; full text: chat_inbox)`
       : record.text
   return `<channel ${attrs}>\n${neutralizeTags(text)}\n</channel>`
 }
@@ -158,7 +162,7 @@ function claim(dir: string, name: string, fs: DrainFs, pid: number): string | un
 export function drainInbox(dir: string, deps: DrainDeps = {}): Drained {
   const fs = deps.fs ?? nodeFs
   const budget = deps.budget ?? DRAIN_BUDGET
-  const drained: Drained = { blocks: [], msgIds: [], sentAt: {}, claimed: [] }
+  const drained: Drained = { blocks: [], msgIds: [], sentAt: {}, records: [], claimed: [] }
   let used = 0
   try {
     recoverStaleClaims(dir, fs, deps)
@@ -166,7 +170,7 @@ export function drainInbox(dir: string, deps: DrainDeps = {}): Drained {
     for (const { name, record } of readCandidates(dir, fs, onBad)) {
       let block: string
       try {
-        block = renderBlock(record)
+        block = renderBlock(record, deps.textCap)
       } catch (error) {
         onBad(name, error)
         continue
@@ -176,6 +180,7 @@ export function drainInbox(dir: string, deps: DrainDeps = {}): Drained {
       if (claimed === undefined) continue
       used += block.length
       drained.blocks.push(block)
+      drained.records.push(record)
       drained.claimed.push(claimed)
       if (record.msgId === undefined) continue
       drained.msgIds.push(record.msgId)

@@ -12,6 +12,7 @@ import {
   adoptCodexThread,
   codexSpoolDirs,
   codexThreadBinder,
+  setQueued,
   type ThreadBinderDeps,
 } from '../server/codex-thread.js'
 import { sessionHost, setCodexThread } from '../server/host.js'
@@ -101,6 +102,26 @@ describe('the spools a Codex hook may announce', () => {
     expect(codexSpoolDirs(HOST_PID, THREAD_A)).toEqual([codexThreadSpoolDir(mine)])
   })
 
+  it('is none while the queue delivers it, and the spool again once a try failed', () => {
+    // Catches: a notice for a message that also arrives as its own turn, or none at all while the queue fails.
+    writeOwner(mine, THREAD_A)
+
+    setQueued(true)
+    expect(codexSpoolDirs(HOST_PID, THREAD_A)).toEqual([])
+    setQueued(false)
+    expect(codexSpoolDirs(HOST_PID, THREAD_A)).toEqual([codexThreadSpoolDir(mine)])
+  })
+
+  it('is none from the binding on', async () => {
+    // Catches: the hook announcing a message between its push and the first delivery.
+    adoptCodexThread(HOST_PID, new EventEmitter())
+    const { bind } = harness(derived, undefined, HOST_PID)
+
+    await bind(THREAD_A)
+
+    expect(codexSpoolDirs(HOST_PID, THREAD_A)).toEqual([])
+  })
+
   it('is the pid spool when no live thread server belongs to this Codex', () => {
     // Catches: hooks under `codex run` going silent, or reading a dead or foreign server's spool.
     writeOwner(DEAD_PID, THREAD_A)
@@ -111,7 +132,7 @@ describe('the spools a Codex hook may announce', () => {
 })
 
 /** A client that holds registrations the way BrokerClient does, over a broker that accepts them. */
-function harness(held: Identity | undefined, reclaim?: string) {
+function harness(held: Identity | undefined, reclaim?: string, hostPid?: number) {
   const sent: ClientMessage[] = []
   const names: string[] = []
   let current = held
@@ -130,7 +151,7 @@ function harness(held: Identity | undefined, reclaim?: string) {
       heldRegistration: () => current,
       holdRegistration: identity => void (current = identity),
     },
-    hostPid: undefined,
+    hostPid,
     readopt: async () => reclaim,
     onRegistered: name => void names.push(name),
   }
