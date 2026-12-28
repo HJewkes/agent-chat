@@ -1811,6 +1811,7 @@ Options:
   --reversible <text>           one line on how to undo the answer
   --on-no-answer <text>         what happens if nobody answers
   --json                        print {"msgId": ...} instead of the bare id
+  --clear                       close the open notice of an `-alarm` label; takes no question
   -h, --help                    display help for command
 
 === agent-chat answers

@@ -71,6 +71,7 @@ import { knownMachineAliases } from '../agents/machine-registry.js'
 import { resolveDeciderAgentId, resolveHostProofMode } from '../config.js'
 import { shapeMeta } from '../inbox/item-shape.js'
 import { fileServiceAsk } from './service-ask.js'
+import { isOwnerRelay } from './owner-relay.js'
 import { PERMISSION_WAITING, permissionNoticeText } from './permission-notice.js'
 import { brokerHost } from './host-guard.js'
 import {
@@ -1591,15 +1592,17 @@ export class SocketServer {
     const from = core.registry.nameOf(conn)
     if (!from) return reply(conn, { t: 'send_result', ok: false, recipients: [], reason: 'not registered' })
 
-    const meta = shapeMeta(shape)
+    const relay = isOwnerRelay(text)
+    const filed = relay ? 'notice' : kind
+    const meta = shapeMeta(relay ? { ...shape, kind: undefined } : shape)
     const { msgId } = core.append({
-      kind,
+      kind: filed,
       actor: from,
       target: HUMAN,
       body: text,
       ...(Object.keys(meta).length > 0 ? { meta } : {}),
     })
-    logEvent('route', { kind, msgId, from, to: HUMAN, delivered: true, recipients: [HUMAN] })
+    logEvent('route', { kind: filed, msgId, from, to: HUMAN, delivered: true, recipients: [HUMAN] })
     reply(conn, { t: 'send_result', ok: true, msgId, recipients: [HUMAN] })
   }
 

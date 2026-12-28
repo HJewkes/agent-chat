@@ -145,6 +145,11 @@ broker refusal (including an unknown `--since`), 2 on a usage error, and 69 when
 is down or is too old to know these frames, which means it needs a restart. Builtin agent
 profiles deny `Bash(agent-chat ask:*)`: an agent asks with `chat_ask` under its own name.
 
+A label ending in `-alarm`, such as `basement-disk-alarm`, is filed as a notice instead of a
+question. Each new reading replaces the open one, any `--kind` is dropped, and
+`agent-chat ask --as <label> --clear` closes it once the condition is below threshold.
+`answers` does not report on these notices.
+
 Two caveats:
 
 - **Labels are not vouched for.** Any unregistered connection can ask under any free
