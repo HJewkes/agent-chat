@@ -4,6 +4,7 @@
  */
 export const EXEC_SCRIPT_FILES = [
   'src/__tests__/budget.test.ts',
+  'src/__tests__/default-account-shim.test.ts',
   'src/__tests__/gh-shim.test.ts',
   'src/__tests__/gh-shim-call-log.test.ts',
   'src/__tests__/gh-shim-rate-limit.test.ts',

@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { trustGap } from '../agents/trust.js'
+import { launcherTrustRefusal, trustGap } from '../agents/trust.js'
 
 /** CC-157: nine agents died on the trust dialog while the warning read the wrong file. */
 
@@ -77,6 +77,19 @@ describe('the spawn trust warning', () => {
     trusting(path.join(home, '.claude.json'))
 
     expect(trustGap(dir)).toContain(`in ${path.join(home, '.claude.json')}`)
+  })
+
+  // Mutation caught: naming no variable for the default account lets a claude wrapper trust the folder elsewhere.
+  it('says how to run claude on the account that needs the trust entry', () => {
+    const dir = path.join(home, 'work')
+    fs.mkdirSync(dir)
+    const configDir = path.join(home, '.claude-profiles', 'agents')
+    trusting(path.join(home, '.claude.json'))
+    trusting(path.join(configDir, '.claude.json'))
+
+    expect(trustGap(dir)).toContain('with CLAUDE_DEFAULT_PROFILE=default')
+    expect(launcherTrustRefusal(dir, undefined)).toContain('with CLAUDE_DEFAULT_PROFILE=default')
+    expect(trustGap(dir, 'waiting', configDir)).toContain(`with CLAUDE_CONFIG_DIR=${configDir}`)
   })
 
   it('still warns for a folder nothing trusts', () => {

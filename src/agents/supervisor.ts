@@ -148,6 +148,7 @@ import { activeWorkRoot, resolveSpawnBriefing, type BriefingResult } from './act
 import { withLinkedDirs } from './linked-dirs.js'
 import { crossingBriefPaths } from './brief-paths.js'
 import {
+  accountSetting,
   childConfigDir,
   defaultConfigDir,
   launchAccount,
@@ -753,7 +754,10 @@ function attachDiagnosis(
   output?: string,
 ): string {
   const login = loginGap(output, site.configDir)
-  if (login !== undefined) return login
+  if (login !== undefined)
+    return site.configDir === undefined
+      ? `${login} Set ${accountSetting(undefined)} for that run too.`
+      : login
   const trust = trustGap(site.cwd, outcome, site.configDir)
   if (trust !== undefined) return trust
   if (handle.surface !== 'headless' && handle.paneRef === undefined)

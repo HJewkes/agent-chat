@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { accountSetting } from './config-dir.js'
 
 /**
  * Why a pane can sit on a bare prompt forever with nothing wrong anywhere else.
@@ -68,7 +69,7 @@ export function trustGap(
       : 'and it will not run in a directory it has not been trusted in'
   return (
     `Claude Code has no accepted trust entry for ${cwd} in ${claudeConfigPath(configDir)}, ${symptom}. ` +
-    'Run `claude` there once and accept it, or spawn into a directory already trusted.'
+    `Run \`claude\` there once with ${accountSetting(configDir)} and accept it, or spawn into a directory already trusted.`
   )
 }
 
@@ -79,10 +80,9 @@ export function trustGap(
  */
 export function launcherTrustRefusal(cwd: string, configDir: string | undefined): string | undefined {
   if (isTrusted(cwd, configDir) !== false) return undefined
-  const env = configDir === undefined ? '' : ` with CLAUDE_CONFIG_DIR=${configDir}`
   return (
     `workspace trust prompt: Claude Code on ${os.hostname()} has no accepted trust entry for ${cwd} ` +
-    `in ${claudeConfigPath(configDir)}; the owner runs \`claude\` there once${env} and accepts it`
+    `in ${claudeConfigPath(configDir)}; the owner runs \`claude\` there once with ${accountSetting(configDir)} and accepts it`
   )
 }
 
