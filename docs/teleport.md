@@ -1306,7 +1306,8 @@ CLI verbs fail at once with `broker unavailable` and exit 69.
 4. **Basement: `agent-chat host list`** shows `<mac host>  darwin  headless,iterm-…`.
 5. **Mac: make the landing dir** (`mkdir ~/agent-landing`) and trust it once per
    profile. For each `CLAUDE_CONFIG_DIR` a teleporting session uses, run `claude`
-   in `~/agent-landing` with that variable set, accept the trust prompt, and
+   in `~/agent-landing` with that variable set (for the default account, leave it unset and set
+   `CLAUDE_DEFAULT_PROFILE=default`), accept the trust prompt, and
    confirm the account is logged in (Remote Control needs it). The launcher never
    seeds trust. An untrusted cwd or landing dir is refused at the probe with
    `workspace trust prompt: Claude Code on <mac host> has no accepted trust entry

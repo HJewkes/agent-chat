@@ -3558,6 +3558,16 @@ describe('a visible spawn still starting at the attach window', () => {
     expect(result.reason).not.toMatch(/trust/i)
   })
 
+  // Mutation caught: returning loginGap's text alone lets a claude wrapper log in another account.
+  it('names the variable that keeps a login on the default account', async () => {
+    const sup = headlessExitingWith('Not logged in\n', workspace())
+
+    const result = await sup.spawn(spawnReq({ spawnerIsSession: true }))
+
+    expect(result.reason).toContain('CLAUDE_CONFIG_DIR unset')
+    expect(result.reason).toContain('Set CLAUDE_DEFAULT_PROFILE=default for that run too.')
+  })
+
   it('names the missing login when only the /login instruction is printed', async () => {
     const configDir = path.join(workspace(), 'account')
     fs.mkdirSync(configDir)

@@ -163,6 +163,18 @@ export const childConfigDir = (account: { dir: string; unset?: boolean }): strin
 /** Where Claude Code keeps its config when `CLAUDE_CONFIG_DIR` is unset: the default account. */
 export const defaultConfigDir = (home: string = os.homedir()): string => path.join(home, '.claude')
 
+/**
+ * CC-1770: a `claude` wrapper on PATH may pick an account whenever `CLAUDE_CONFIG_DIR` is unset, so
+ * the default account is named outright with the variable it reads. Claude Code itself ignores it.
+ */
+export const DEFAULT_ACCOUNT_ENV = { CLAUDE_DEFAULT_PROFILE: 'default' } as const
+
+/** The variable a person sets to run `claude` by hand on the account at `configDir`, undefined for the default one. */
+export const accountSetting = (configDir: string | undefined): string =>
+  configDir === undefined
+    ? `CLAUDE_DEFAULT_PROFILE=${DEFAULT_ACCOUNT_ENV.CLAUDE_DEFAULT_PROFILE}`
+    : `CLAUDE_CONFIG_DIR=${configDir}`
+
 /** CC-200: a chosen dir as a launch account; the default account runs with `CLAUDE_CONFIG_DIR` unset. */
 export const launchAccount = (dir: string, home: string = os.homedir()): { dir: string; unset?: true } =>
   path.resolve(dir) === defaultConfigDir(home) ? { dir, unset: true } : { dir }

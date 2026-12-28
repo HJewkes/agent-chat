@@ -16,6 +16,7 @@ import { pinnedGitEnv } from '../git.js'
 import { agentEnv, type AgentEnvOptions } from './agent-env.js'
 import { resolveBasePath } from './base-path.js'
 import { recordClaudeBin, resolveClaudeBin } from './claude-bin.js'
+import { DEFAULT_ACCOUNT_ENV } from './config-dir.js'
 import { resolveOrphanReapKill } from '../config.js'
 import { logEvent } from '../broker/log.js'
 import { LAUNCHER_PID_ENV } from './launcher.js'
@@ -166,6 +167,17 @@ export function planConfigDir(plan: LaunchPlan, base: NodeJS.ProcessEnv = proces
 }
 
 /**
+ * CC-1770: the plan with the default account pinned when claude will start with no `CLAUDE_CONFIG_DIR`.
+ * Done at launch, which every surface goes through, so a plan stored before the pin existed gets it too.
+ */
+export function withAccountPin(plan: LaunchPlan, base: NodeJS.ProcessEnv = process.env): LaunchPlan {
+  const unset = plan.unsetEnv?.includes('CLAUDE_CONFIG_DIR') === true
+  const dir = unset ? undefined : (plan.env.CLAUDE_CONFIG_DIR ?? base.CLAUDE_CONFIG_DIR)
+  // An empty value counts as unset, as a wrapper reads it.
+  return dir ? plan : { ...plan, env: { ...plan.env, ...DEFAULT_ACCOUNT_ENV } }
+}
+
+/**
  * `agent-chat run-agent <id>`: the verb every stored relaunch script calls. `ask` is the ledger
  * gate (TP-4256 A3), absent while `INTEGRITY_MODE` is `off`; it runs before the plan is even read.
  * In `shadow` it asks, so the broker writes what it would deny, and launches whatever the answer.
@@ -183,7 +195,7 @@ export async function runAgentVerb(
   const dir = planConfigDir(stored)
   const continued = continueStarted(stored, id => findTranscript(stored.cwd, id, dir).exists)
   if (continued !== stored) refuseIfHeld(agentId, continued, dir)
-  const shimmed = withShims(continued)
+  const shimmed = withShims(withAccountPin(continued))
   const name = shimmed.env.AGENT_CHAT_NAME
   const root = launchTmpRoot()
   const options = launchOptions(agentId, name, { root })
