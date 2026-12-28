@@ -121,12 +121,17 @@ describe('installedClaudeVersion', () => {
     fs.rmSync(world, { recursive: true, force: true })
   })
 
-  const executable = (...segments: string[]): string => {
+  const script = (content: string, ...segments: string[]): string => {
     const file = path.join(world, ...segments)
     fs.mkdirSync(path.dirname(file), { recursive: true })
-    fs.writeFileSync(file, '#!/bin/sh\n', { mode: 0o755 })
+    fs.writeFileSync(file, content, { mode: 0o755 })
     return file
   }
+
+  const executable = (...segments: string[]): string => script('#!/bin/sh\n', ...segments)
+
+  /** A `claude` with these contents and no version in its realpath, as the `PATH` dir holding it. */
+  const unversioned = (content: string): string => path.dirname(script(content, 'unversioned', 'claude'))
 
   /** A wrapper script named `claude`, whose realpath carries no version. */
   const wrapper = (): string => path.dirname(executable('wrapper', 'claude'))
@@ -147,6 +152,32 @@ describe('installedClaudeVersion', () => {
     onPath(wrapper(), install('2.1.300'))
 
     expect(installedClaudeVersion()).toBe('2.1.300')
+  })
+
+  it.each(['#!/bin/bash', '#!/usr/bin/env bash', '#!/usr/bin/env zsh'])(
+    'looks past a wrapper starting %s',
+    shebang => {
+      onPath(unversioned(`${shebang}\nexec "$real" "$@"\n`), install('2.1.300'))
+
+      expect(installedClaudeVersion()).toBe('2.1.300')
+    },
+  )
+
+  it.each([
+    ['a compiled binary', '\x7fELF\x02\x01'],
+    ['a node script', '#!/usr/bin/env node\n'],
+    ['a package-manager launcher', '#!/bin/sh\nexec node "$basedir/node_modules/pkg/cli.js" "$@"\n'],
+    ['a script too long to read through', `#!/bin/sh\n${'#'.repeat(70_000)}\n`],
+  ])('finds no version when %s comes ahead of a native install', (_kind, content) => {
+    onPath(unversioned(content), install('2.1.300'))
+
+    expect(installedClaudeVersion()).toBeUndefined()
+  })
+
+  it('finds no version when a wrapper hands on to an unidentified binary', () => {
+    onPath(wrapper(), unversioned('\x7fELF'), install('2.1.300'))
+
+    expect(installedClaudeVersion()).toBeUndefined()
   })
 
   it('finds no version when a wrapper is the only claude on PATH', () => {
