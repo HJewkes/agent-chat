@@ -212,3 +212,48 @@ describe('the decider and a service ask', () => {
     expect(core.events.decidedQueue()).toEqual([])
   })
 })
+
+describe('an alarm label (CC-1776)', () => {
+  const alarm = 'basement-disk-alarm'
+  const openFrom = (core: BrokerCore) => core.events.humanQueue().filter(i => i.from === alarm)
+
+  it('a second basement-disk-alarm replaces the first and a clear reading closes it', () => {
+    const { core, wire } = setup()
+    const script = wire()
+    serviceAsk(script, { as: alarm, text: '150G left', kind: 'decision' })
+
+    const second = serviceAsk(script, { as: alarm, text: '120G left', kind: 'decision' })
+
+    expect(openFrom(core).map(i => [i.msgId, i.kind, i.meta.kind])).toEqual([
+      [second.msgId, 'notice', undefined],
+    ])
+    expect(serviceAsk(script, { as: alarm, text: '900G left', clear: true }).ok).toBe(true)
+    expect(openFrom(core)).toEqual([])
+  })
+
+  it('closes a question the same alarm left open before alarms were notices', () => {
+    const { core, wire } = setup()
+    core.append({
+      kind: 'question',
+      actor: alarm,
+      target: 'human',
+      body: 'old',
+      meta: { source: 'service' },
+    })
+
+    serviceAsk(wire(), { as: alarm, text: '150G left' })
+
+    expect(openFrom(core).map(i => i.kind)).toEqual(['notice'])
+  })
+
+  it('leaves another label open and refuses a clear from a label that is not an alarm', () => {
+    const { core, wire } = setup()
+    const script = wire()
+    serviceAsk(script, { as: 'factory-t' })
+
+    serviceAsk(script, { as: alarm, text: '900G left', clear: true })
+
+    expect(serviceAsk(script, { as: 'factory-t', clear: true }).ok).toBe(false)
+    expect(questions(core)).toHaveLength(1)
+  })
+})

@@ -81,6 +81,7 @@ const Args = z.object({
   blocking: z.enum(ASK_BLOCKING).optional(),
   reversible: z.string().optional(),
   json: z.boolean().optional(),
+  clear: z.boolean().optional(),
 })
 
 /**
@@ -118,17 +119,20 @@ export const askVerb = defineVerb({
       reversible: { long: '--reversible <text>', description: 'one line on how to undo the answer' },
       onNoAnswer: { long: '--on-no-answer <text>', description: 'what happens if nobody answers' },
       json: { long: '--json', description: 'print {"msgId": ...} instead of the bare id' },
+      clear: { long: '--clear', description: 'close the open notice of an `-alarm` label; takes no question' },
     },
   },
   async run({ as, text: words, textStdin, json, option, optionDescription, ...shape }, ctx) {
     const options = optionShape(option, optionDescription)
-    const text = await questionText(words, textStdin)
+    // An older broker ignores `clear` and refuses the empty text, so it can never file a clear as a question.
+    const text = shape.clear ? '' : await questionText(words, textStdin)
     const frame = { t: 'service_ask', as, text, ...shape, ...options } as const
     const res = (await serviceRequest(ctx, frame, 'service_ask_result')) as Extract<
       ServerMessage,
       { t: 'service_ask_result' }
     >
-    if (!res.ok || !res.msgId) return { ok: false, lines: [], errors: [res.reason ?? 'refused'] }
+    if (!res.ok) return { ok: false, lines: [], errors: [res.reason ?? 'refused'] }
+    if (!res.msgId) return { ok: true, lines: [] }
     return { ok: true, lines: [json ? JSON.stringify({ msgId: res.msgId }) : res.msgId] }
   },
 })

@@ -1080,7 +1080,7 @@ export type ClientMessage =
    * The row carries `meta.source = 'service'`, which the decider path refuses,
    * so only an answer from the human queue can close it.
    */
-  | ({ t: 'service_ask'; as: string; text: string } & ItemShape)
+  | ({ t: 'service_ask'; as: string; text: string; clear?: boolean | undefined } & ItemShape)
   /**
    * TP-4256: a spawned agent's tool hook reports the files a later shell sources. `nonce` is the
    * one the launcher registered at spawn; the broker compares `records` with what it holds and
