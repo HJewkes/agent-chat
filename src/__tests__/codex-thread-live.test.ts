@@ -377,6 +377,33 @@ describe('a sub-agent of a Codex thread', () => {
   })
 })
 
+describe('a sub-agent called while no broker is running', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ac-codex-late-'))
+  afterAll(async () => {
+    await reapBroker(home)
+    fs.rmSync(home, { recursive: true, force: true })
+  })
+
+  it('is off the roster once the broker appears', async () => {
+    // Catches: a late join that registers the child, which had nothing to give up when it called.
+    const child = await startServer({ AGENT_CHAT_HOME: home, AGENT_CHAT_NO_AUTOSTART: '1' })
+    const listed = () => child.call('chat_list', {}, threadId(2), threadId(1))
+    expect(await listed()).toContain('not connected')
+
+    spawn(process.execPath, [CLI, 'broker'], {
+      env: { ...process.env, AGENT_CHAT_HOME: home },
+      detached: true,
+      stdio: 'ignore',
+    }).unref()
+    await expect
+      .poll(() => fs.readFileSync(path.join(home, 'broker.log'), 'utf8'), { timeout: 15_000 })
+      .toContain('broker_wait_ended')
+    await pause(PAST_DEBOUNCE_MS)
+
+    expect(await listed()).toContain('No sessions are registered')
+  }, 30_000)
+})
+
 describe('a Codex under `codex run`', () => {
   it('keeps the pid-keyed directory and session id, whatever thread its calls name', async () => {
     // Catches: applying the per-thread key to a supervised session, whose supervisor watches the pid key.

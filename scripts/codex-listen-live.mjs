@@ -2,7 +2,8 @@
 // CC-1525 (S6, PG-15): proves against the real `codex` binary that a peer message wakes or
 // steers a supervised thread. A mock Responses server stands in for the model, and a scratch
 // HOME, CODEX_HOME and AGENT_CHAT_HOME keep the live broker out of it. CC-1765 adds two threads on
-// one unsupervised app-server, which `codex queue` reaches. Run after `npm run build`:
+// one unsupervised app-server, which `codex queue` reaches, and CC-1773 a thread with sub-agents.
+// Run after `npm run build`:
 //   AGENT_CHAT_LIVE=1 node scripts/codex-listen-live.mjs
 import { execFileSync, spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
@@ -84,7 +85,7 @@ const finalMessage = {
   content: [{ type: 'output_text', text: 'mock final' }],
 }
 
-/** Answers each model request from `replies`, then with a final message, and logs every body. */
+/** Answers each model request from `pick`, then `replies`, then a final message, and logs every body. */
 function startMock(port) {
   const mock = { requests: [], replies: [] }
   mock.server = http.createServer((req, res) => {
@@ -94,9 +95,10 @@ function startMock(port) {
       if (!req.url.endsWith('/responses')) return res.end('{"models":[]}')
       mock.requests.push({ at: Date.now(), body: JSON.parse(body) })
       const id = `resp-${mock.requests.length}`
+      const item = mock.pick?.(mock.requests.at(-1)) ?? mock.replies.shift() ?? finalMessage
       res.writeHead(200, { 'content-type': 'text/event-stream' })
       res.write(sse('response.created', { response: { id } }))
-      res.write(sse('response.output_item.done', { item: mock.replies.shift() ?? finalMessage }))
+      res.write(sse('response.output_item.done', { item }))
       res.end(sse('response.completed', { response: { id, usage } }))
     })
   })
@@ -151,7 +153,7 @@ async function startPeer(env) {
       20_000,
       `${to} on the bus`,
     )
-  return { send }
+  return { send, list: async () => JSON.parse(await call('chat_list', {})).content[0].text }
 }
 
 const processTable = () =>
@@ -170,6 +172,12 @@ function codexChain(supervisorPid) {
   const native = wrapper && table.find(p => p.ppid === wrapper.pid)
   const mcp = native && table.find(p => p.ppid === native.pid && p.args.includes(' mcp'))
   return { wrapper, native, mcp }
+}
+
+function isUnder(entry, ancestor, table = processTable()) {
+  for (let at = entry; at !== undefined; at = table.find(p => p.pid === at.ppid))
+    if (at.ppid === ancestor) return true
+  return false
 }
 
 function rolloutLines(codexHome) {
@@ -424,10 +432,10 @@ env = { ${['AGENT_CHAT_HOME', 'AGENT_CHAT_PORT', 'AGENT_CHAT_EXIT_WITH_PID']
 `
 
 /** An app-server that no `codex run` supervises, and the turns each of its threads started. */
-async function startThreadHost(env, mockPort) {
-  const codexHome = writeCodexHome('cx-threads', mockPort, false)
+async function startThreadHost(env, mockPort, name = 'cx-threads') {
+  const codexHome = writeCodexHome(name, mockPort, false)
   fs.appendFileSync(path.join(codexHome, 'config.toml'), mcpToml(env))
-  const cwd = path.join(scratch, 'threads')
+  const cwd = path.join(scratch, `${name}-work`)
   fs.mkdirSync(cwd, { recursive: true })
   const child = spawn('codex', ['app-server'], {
     env: { ...env, CODEX_HOME: codexHome },
@@ -459,7 +467,7 @@ async function startThreadHost(env, mockPort) {
     (await request('thread/start', { cwd, approvalPolicy: 'never', sandbox: 'read-only' })).thread.id
   const startTurn = (threadId, text) =>
     request('turn/start', { threadId, input: [{ type: 'text', text, text_elements: [] }] })
-  return { newThread, startTurn, turnsOf: id => turns.filter(turn => turn === id).length }
+  return { pid: child.pid, newThread, startTurn, turnsOf: id => turns.filter(turn => turn === id).length }
 }
 
 const chatTool = (name, args) => ({
@@ -535,6 +543,63 @@ async function queueWhileBusy(mock, peer, host, thread) {
   )
 }
 
+const spawnAgent = (request, message) => {
+  const group = request.body.tools.find(tool => tool.tools?.some(inner => inner.name === 'spawn_agent'))
+  return {
+    type: 'function_call',
+    call_id: `call-${randomBytes(3).toString('hex')}`,
+    namespace: group.name,
+    name: 'spawn_agent',
+    arguments: JSON.stringify({ message, fork_context: false }),
+  }
+}
+
+const outputsOf = request => request.body.input.filter(item => item.type === 'function_call_output')
+
+/** The parent registers and starts three sub-agents; those given `kid` read and try to send. */
+function familyScript(root, kid, quiet) {
+  const kidCalls = [chatTool('chat_inbox', {}), chatTool('chat_send', { to: 'cx-peer', text: kid })]
+  const register = () => chatTool('chat_register', { name: 'cx-parent', status: 'CC-1773 probe thread' })
+  const spawns = [kid, kid, quiet].map(message => request => spawnAgent(request, message))
+  const parentSteps = [register, ...spawns]
+  return request => {
+    const done = outputsOf(request).length
+    if (itemsWith(request, root).length > 0) return parentSteps[done]?.(request)
+    return itemsWith(request, kid).length > 0 ? kidCalls[done] : undefined
+  }
+}
+
+/** CC-1773: two sub-agents that call agent-chat, and a quiet one that never does. */
+async function subagentsStayOffTheBus(mock, peer, env) {
+  const [root, kid, quiet, marker] = ['ROOT', 'KID', 'QUIET', 'PARENT'].map(role => `CX${role}-${nonce}`)
+  mock.pick = familyScript(root, kid, quiet)
+  const host = await startThreadHost(env, mock.port, 'cx-family')
+  await host.startTurn(await host.newThread(), root)
+  const own = (request, text) => itemsWith(request, text).length > 0 && itemsWith(request, root).length === 0
+  const finished = () => mock.requests.filter(r => own(r, kid) && outputsOf(r).length === 2)
+  const quietRan = () => mock.requests.some(r => own(r, quiet))
+  await until(() => finished().length === 2 && quietRan(), 20_000, 'the sub-agents')
+  await sleep(2_000)
+
+  const servers = processTable().filter(p => p.args.includes(`${cli} mcp`) && isUnder(p, host.pid))
+  const rows = (await peer.list()).split('\n- ').filter(row => row.includes('/cx-family-work'))
+  const names = rows.map(row => row.split(' ')[0])
+  const answers = outputsOf(finished()[0]).map(item => JSON.stringify(item.output))
+  await peer.send('cx-parent', `${marker} from the probe peer`)
+  const reached = await until(() => requestsWith(mock, marker)[0], 20_000, marker).catch(() => null)
+  await sleep(2_000)
+  const woken = requestsWith(mock, marker)
+  const parentOnly = reached !== null && woken.length === 1 && itemsWith(reached, root).length > 0
+  const refused = answers.every(answer => answer.includes('sub-agent'))
+  const pass = names.join() === 'cx-parent' && refused && parentOnly
+  check('sub-agents stay off the bus, and only the parent is woken', pass, [
+    `sessions in chat_list from this Codex: ${names.join()}`,
+    `MCP servers of 1 thread and 3 sub-agents: ${servers.length}`,
+    `a sub-agent's chat_inbox and chat_send: ${answers.map(a => a.slice(-150)).join(' | ')}`,
+    `requests carrying the parent's message: ${woken.length}, in the parent thread only: ${parentOnly}`,
+  ])
+}
+
 /** Each part gets its own mock, so parts that share only the broker and the peer run side by side. */
 async function withMock(part) {
   const port = await freePort()
@@ -560,6 +625,7 @@ const probeParts = (peer, env) => [
     const host = await startThreadHost(env, mock.port)
     await queueWhileBusy(mock, peer, host, await wakeTwoThreads(mock, peer, host))
   },
+  mock => subagentsStayOffTheBus(mock, peer, env),
 ]
 
 function signal(pid, name) {
@@ -589,7 +655,7 @@ async function main() {
     fs.rmSync(scratch, { recursive: true, force: true })
   }
   console.log(`${results.filter(Boolean).length}/${results.length} assertions passed`)
-  process.exitCode = results.every(Boolean) && results.length === 7 ? 0 : 1
+  process.exitCode = results.every(Boolean) && results.length === 8 ? 0 : 1
 }
 
 await main()
