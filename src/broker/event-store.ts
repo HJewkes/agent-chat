@@ -1,4 +1,5 @@
 import type {
+  ClosedItem,
   CursoredMessage,
   DecidedItem,
   DeliveredMessage,
@@ -167,6 +168,15 @@ export interface EventStore {
 
   /** Open plain notices and messages to the human written at or before `cutoff` (CC-811), oldest first. */
   agedOutCandidates(cutoff: number): string[]
+
+  /** Open, undecided questions a session asked (CC-1777), oldest first; one reopened before is never listed again. */
+  staleAskerCandidates(): QueueItem[]
+
+  /** When `name` last wrote any row. */
+  lastSeenAt(name: string): number | undefined
+
+  /** Questions closed as `stale-asker` and not reopened, latest close first. */
+  staleAskerClosed(): ClosedItem[]
 
   /** How many items of one kind this session has outstanding, for budgeting. */
   openCount(actor: string, kind: EventKind): number

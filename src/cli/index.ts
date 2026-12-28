@@ -29,6 +29,7 @@ import { debugLogVerb } from './verbs/debug-log.js'
 import { debugPsVerb } from './verbs/debug-ps.js'
 import { digestVerb } from './verbs/digest.js'
 import { dismissVerb } from './verbs/dismiss.js'
+import { reopenVerb } from './verbs/reopen.js'
 import { doctorVerb } from './verbs/doctor.js'
 import { endorseVerb } from './verbs/endorse.js'
 import { ghCallsVerb } from './verbs/gh-calls.js'
@@ -83,6 +84,7 @@ function addHumanCommands(program: Command): void {
     .action((id: string, text: string[]) => human.verdict(id, text, 'answer'))
 
   addVerb(program, dismissVerb, { helpGroup: HUMAN })
+  addVerb(program, reopenVerb, { helpGroup: HUMAN })
   addVerb(program, approveVerb, { helpGroup: HUMAN })
   addVerb(program, endorseVerb, { helpGroup: HUMAN })
   addVerb(program, digestVerb, { helpGroup: HUMAN })

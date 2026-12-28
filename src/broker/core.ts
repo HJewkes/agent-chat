@@ -38,6 +38,7 @@ import { ClaimLedger } from './claims.js'
 import { claimWake, type ClaimWake } from './claim-wake.js'
 import { pushHoldFor } from './push-hold.js'
 import { strandedPredecessor } from './stranded-predecessor.js'
+import { STALE_ASKER } from './stale-asker.js'
 import { SEAT_HOLD_MARK, heldMessages, holdVerdict } from './seat-hold.js'
 import { TELEPORT_GAP_MS, midTeleport } from './teleport-window.js'
 
@@ -125,7 +126,7 @@ export class BrokerCore<C = Conn> {
   readonly claims: ClaimLedger
 
   private readonly reports: ReportBatcher<C>
-  private readonly isSeat: (name: string) => boolean
+  readonly isSeat: (name: string) => boolean
   /** CC-321: reports a connection closed on unpushed, by name, pushed to the next connection to take that name. */
   private readonly stranded = new StrandedReports()
   /** CC-1140: the log id a non-seat name went dark at, read as it registers, until its missed answers are pushed. */
@@ -918,6 +919,20 @@ export class BrokerCore<C = Conn> {
   dismiss(msgId: string): VerdictResult {
     if (!this.events.isOpen(msgId)) return { ok: false, reason: `${msgId} is not an open item` }
     this.append({ kind: 'resolution', actor: HUMAN, ref: msgId, body: 'dismissed' })
+    return { ok: true }
+  }
+
+  /** CC-1777: undo a `stale-asker` close. The sweep leaves a reopened item to the human for good. */
+  reopen(msgId: string): VerdictResult {
+    const closed = this.events.staleAskerClosed().find(item => item.msgId === msgId)
+    if (closed === undefined) return { ok: false, reason: `${msgId} is not closed as ${STALE_ASKER}` }
+    this.append({
+      kind: 'reopened',
+      actor: HUMAN,
+      ref: closed.closeId,
+      body: STALE_ASKER,
+      meta: { item: msgId },
+    })
     return { ok: true }
   }
 
