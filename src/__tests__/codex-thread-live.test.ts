@@ -386,9 +386,9 @@ describe('a sub-agent called while no broker is running', () => {
 
   it('is off the roster once the broker appears', async () => {
     // Catches: a late join that registers the child, which had nothing to give up when it called.
-    const child = await startServer({ AGENT_CHAT_HOME: home, AGENT_CHAT_NO_AUTOSTART: '1' })
-    const listed = () => child.call('chat_list', {}, threadId(2), threadId(1))
-    expect(await listed()).toContain('not connected')
+    const env = { AGENT_CHAT_HOME: home, AGENT_CHAT_NO_AUTOSTART: '1' }
+    const child = await startServer(env)
+    expect(await child.call('chat_list', {}, threadId(2), threadId(1))).toContain('not connected')
 
     spawn(process.execPath, [CLI, 'broker'], {
       env: { ...process.env, AGENT_CHAT_HOME: home },
@@ -400,7 +400,12 @@ describe('a sub-agent called while no broker is running', () => {
       .toContain('broker_wait_ended')
     await pause(PAST_DEBOUNCE_MS)
 
-    expect(await listed()).toContain('No sessions are registered')
+    // Asked by another thread, since a further call of the child's own would make it leave.
+    const other = await startServer(env)
+    await other.call('chat_register', { name: 'cx-other' }, threadId(3))
+    const listed = await other.call('chat_list', {}, threadId(3))
+    expect(listed).toContain('cx-other')
+    expect(listed.split(WORK)).toHaveLength(2)
   }, 30_000)
 })
 
