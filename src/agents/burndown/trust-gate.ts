@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { home } from '../../paths.js'
-import { resolveClaudeBin } from '../claude-bin.js'
+import { isExecutable, pathCandidates, resolveClaudeBin } from '../claude-bin.js'
 import {
   claudeConfigPath,
   hasTrustEntry,
@@ -19,16 +19,31 @@ import {
 export const worktreePathFor = (repo: string, agentName: string): string =>
   path.join(repo, '.worktrees', agentName)
 
-/** The version of the `claude` a spawn would run, read from a native install's `versions/<semver>` target. */
-export function installedClaudeVersion(): string | undefined {
-  const resolution = resolveClaudeBin({ env: process.env, stateDir: home() })
-  if ('error' in resolution) return undefined
+/** The version a native install's `versions/<semver>` target names; a wrapper script has none. */
+function versionOf(bin: string): string | undefined {
   try {
-    const version = path.basename(fs.realpathSync(resolution.bin))
+    const version = path.basename(fs.realpathSync(bin))
     return /^\d+\.\d+\.\d+$/.test(version) ? version : undefined
   } catch {
     return undefined
   }
+}
+
+/** The override is what a spawn runs, so it alone counts; a `PATH` wrapper hands on to an install further down. */
+function versionCandidates(env: NodeJS.ProcessEnv): string[] {
+  const override = env.AGENT_CHAT_CLAUDE
+  if (override && isExecutable(override)) return [override]
+  const onPath = pathCandidates(env).filter(isExecutable)
+  if (onPath.length > 0) return onPath
+  const resolution = resolveClaudeBin({ env, stateDir: home() })
+  return 'error' in resolution ? [] : [resolution.bin]
+}
+
+/** The version of the `claude` a spawn would run, read from the file system without running it. */
+export function installedClaudeVersion(): string | undefined {
+  return versionCandidates(process.env)
+    .map(versionOf)
+    .find(version => version !== undefined)
 }
 
 /** Fails closed on a release nobody has read the trust rule of, and names the step that would admit it. */

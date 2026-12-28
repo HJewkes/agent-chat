@@ -42,7 +42,7 @@ export type ClaudeBinResolution =
   /** Every candidate tried, in order, so the caller can report what was missing. */
   | { error: string; tried: string[] }
 
-const realExists = (candidate: string): boolean => {
+export const isExecutable = (candidate: string): boolean => {
   try {
     fs.accessSync(candidate, fs.constants.X_OK)
     return true
@@ -66,14 +66,14 @@ const wellKnownLocations = (home: string): string[] =>
   USUAL_LOCATIONS.map(location => location.replace('$HOME', home))
 
 /** Walks every `PATH` dir rather than stopping at the first, matching `checkCliOnPath` in doctor.ts. */
-const pathCandidates = (env: NodeJS.ProcessEnv): string[] =>
+export const pathCandidates = (env: NodeJS.ProcessEnv): string[] =>
   (env.PATH ?? '')
     .split(path.delimiter)
     .filter(dir => dir !== '')
     .map(dir => path.join(dir, 'claude'))
 
 export function resolveClaudeBin(req: ClaudeBinRequest): ClaudeBinResolution {
-  const exists = req.exists ?? realExists
+  const exists = req.exists ?? isExecutable
   const readFirstLine = req.readFirstLine ?? realReadFirstLine
   const home = req.home ?? req.env.HOME ?? ''
   const tried: string[] = []

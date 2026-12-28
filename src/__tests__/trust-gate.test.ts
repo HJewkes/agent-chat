@@ -1,8 +1,8 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { trustRefusal } from '../agents/burndown/trust-gate.js'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { installedClaudeVersion, trustRefusal } from '../agents/burndown/trust-gate.js'
 import { VERIFIED_TRUST_RULE_VERSIONS } from '../agents/trust.js'
 
 describe('trustRefusal by CLI version', () => {
@@ -105,5 +105,73 @@ describe('trustRefusal by CLI version', () => {
 
   it('does not treat an inherited property name as a verified release', () => {
     expect(refusal('toString')).toContain('is not one of')
+  })
+})
+
+describe('installedClaudeVersion', () => {
+  let world: string
+
+  beforeEach(() => {
+    world = fs.mkdtempSync(path.join(os.tmpdir(), 'claude-version-'))
+    vi.stubEnv('AGENT_CHAT_CLAUDE', undefined)
+  })
+
+  afterEach(() => {
+    vi.unstubAllEnvs()
+    fs.rmSync(world, { recursive: true, force: true })
+  })
+
+  const executable = (...segments: string[]): string => {
+    const file = path.join(world, ...segments)
+    fs.mkdirSync(path.dirname(file), { recursive: true })
+    fs.writeFileSync(file, '#!/bin/sh\n', { mode: 0o755 })
+    return file
+  }
+
+  /** A wrapper script named `claude`, whose realpath carries no version. */
+  const wrapper = (): string => path.dirname(executable('wrapper', 'claude'))
+
+  /** A native install: `claude` linking to `versions/<version>`. */
+  const install = (version: string): string => {
+    const bin = path.join(world, `install-${version}`)
+    fs.mkdirSync(bin)
+    fs.symlinkSync(executable('versions', version), path.join(bin, 'claude'))
+    return bin
+  }
+
+  const onPath = (...dirs: string[]): void => {
+    vi.stubEnv('PATH', dirs.join(path.delimiter))
+  }
+
+  it('reads the real version when a wrapper comes first on PATH', () => {
+    onPath(wrapper(), install('2.1.300'))
+
+    expect(installedClaudeVersion()).toBe('2.1.300')
+  })
+
+  it('finds no version when a wrapper is the only claude on PATH', () => {
+    onPath(wrapper())
+
+    expect(installedClaudeVersion()).toBeUndefined()
+  })
+
+  it('reads the first install when PATH has no wrapper', () => {
+    onPath(install('2.1.300'), install('2.1.299'))
+
+    expect(installedClaudeVersion()).toBe('2.1.300')
+  })
+
+  it('reads the override ahead of PATH', () => {
+    onPath(install('2.1.300'))
+    vi.stubEnv('AGENT_CHAT_CLAUDE', path.join(install('2.1.299'), 'claude'))
+
+    expect(installedClaudeVersion()).toBe('2.1.299')
+  })
+
+  it('finds no version when the override carries none, since the spawn would run it', () => {
+    onPath(install('2.1.300'))
+    vi.stubEnv('AGENT_CHAT_CLAUDE', path.join(wrapper(), 'claude'))
+
+    expect(installedClaudeVersion()).toBeUndefined()
   })
 })
