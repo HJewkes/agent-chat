@@ -1,7 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { home } from '../../paths.js'
-import { resolveClaudeBin } from '../claude-bin.js'
+import { isExecutable, pathCandidates, resolveClaudeBin } from '../claude-bin.js'
 import {
   claudeConfigPath,
   hasTrustEntry,
@@ -19,16 +19,64 @@ import {
 export const worktreePathFor = (repo: string, agentName: string): string =>
   path.join(repo, '.worktrees', agentName)
 
-/** The version of the `claude` a spawn would run, read from a native install's `versions/<semver>` target. */
-export function installedClaudeVersion(): string | undefined {
-  const resolution = resolveClaudeBin({ env: process.env, stateDir: home() })
-  if ('error' in resolution) return undefined
+/** The version a native install's `versions/<semver>` target names; no other layout has one. */
+function versionOf(bin: string): string | undefined {
   try {
-    const version = path.basename(fs.realpathSync(resolution.bin))
+    const version = path.basename(fs.realpathSync(bin))
     return /^\d+\.\d+\.\d+$/.test(version) ? version : undefined
   } catch {
     return undefined
   }
+}
+
+const SHELL_SHEBANG = /^#!\s*(\S*\/)?(env\s+)?(ba|da|z)?sh\s/
+const WRAPPER_READ_LIMIT = 64 * 1024
+
+/** The whole text of a short file; undefined when it is longer than the limit or cannot be read. */
+function readShort(file: string): string | undefined {
+  try {
+    const fd = fs.openSync(file, 'r')
+    try {
+      const buffer = Buffer.alloc(WRAPPER_READ_LIMIT + 1)
+      const length = fs.readSync(fd, buffer, 0, buffer.length, 0)
+      return length > WRAPPER_READ_LIMIT ? undefined : buffer.toString('utf8', 0, length)
+    } finally {
+      fs.closeSync(fd)
+    }
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * A shell script that can hand on to the next install. A package manager's launcher is one too, but
+ * it runs the package under `node_modules`, so it is an install of unknown version.
+ */
+function isWrapper(bin: string): boolean {
+  const text = readShort(bin)
+  return text !== undefined && SHELL_SHEBANG.test(text) && !text.includes('node_modules')
+}
+
+/** The override is what a spawn runs, so it alone counts; a `PATH` wrapper hands on to an install further down. */
+function versionCandidates(env: NodeJS.ProcessEnv): string[] {
+  const override = env.AGENT_CHAT_CLAUDE
+  if (override && isExecutable(override)) return [override]
+  const onPath = pathCandidates(env).filter(isExecutable)
+  if (onPath.length > 0) return onPath
+  const resolution = resolveClaudeBin({ env, stateDir: home() })
+  return 'error' in resolution ? [] : [resolution.bin]
+}
+
+/**
+ * The version of the `claude` a spawn would run, read without running it. Only a wrapper is looked
+ * past: any other candidate with no version is what would run, so its version is unknown.
+ */
+export function installedClaudeVersion(): string | undefined {
+  for (const candidate of versionCandidates(process.env)) {
+    const version = versionOf(candidate)
+    if (version !== undefined || !isWrapper(candidate)) return version
+  }
+  return undefined
 }
 
 /** Fails closed on a release nobody has read the trust rule of, and names the step that would admit it. */
