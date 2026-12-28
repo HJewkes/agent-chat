@@ -1736,6 +1736,15 @@ export class SocketServer {
     reply(conn, { t: 'decided_result', ...result })
   }
 
+  private handleReopen(conn: Conn, msgId: string): void {
+    if (!this.admits(conn, 'reopen')) {
+      this.refuseToSession(conn, 'reopen a queue item')
+      const reason = 'reopening a closed item is the human’s call' + this.refusalHint(conn, 'reopen')
+      return reply(conn, { t: 'answer_result', ok: false, reason })
+    }
+    reply(conn, { t: 'answer_result', ...this.core.reopen(msgId) })
+  }
+
   /**
    * Close a queue item without answering it. Unlike `answer`, the item's own
    * AUTHOR may withdraw its own request — declining someone else's is still
@@ -2473,6 +2482,7 @@ export class SocketServer {
           t: 'queue_result',
           items: core.events.humanQueue(),
           decided: core.events.decidedQueue(),
+          ...(msg.closed === true ? { closed: core.events.staleAskerClosed() } : {}),
         })
       case 'decided':
         return this.handleDecided(conn, msg)
@@ -2480,6 +2490,8 @@ export class SocketServer {
         return this.handleAnswer(conn, msg.msgId, msg.text, msg.channel)
       case 'dismiss':
         return this.handleDismiss(conn, msg.msgId)
+      case 'reopen':
+        return this.handleReopen(conn, msg.msgId)
       case 'approve_permission':
         return this.handleApprovePermission(conn, msg.msgId, msg.behavior)
       case 'history':

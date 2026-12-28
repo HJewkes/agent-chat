@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import { createRequire } from 'node:module'
 import type { DatabaseSync as DatabaseSyncType } from 'node:sqlite'
+import { CLOSED } from '../broker/closed-items.js'
 import { NOTICE_LIVE } from '../broker/notice-expiry.js'
 import { resolveNoticeTtlMs } from '../config.js'
 import type {
@@ -35,7 +36,6 @@ const WEEK_MS = 7 * 24 * 3_600_000
 /** Mirrors `APPROVAL_TTL_MS` in the event log: an unanswered approval older than this is presumed answered. */
 const APPROVAL_TTL_MS = 10 * 60 * 1000
 
-const CLOSED = `SELECT ref FROM events WHERE kind IN ('answer','resolution') AND ref IS NOT NULL`
 const DECIDED = `SELECT ref FROM events WHERE kind = 'decided' AND ref IS NOT NULL`
 
 export const EMPTY_FACTS: LedgerFacts = {

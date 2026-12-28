@@ -56,6 +56,7 @@ and the reason tells the caller to run the verb from a plain shell, not an agent
 | `human_send`         | `handleHumanSend`                                               |
 | `answer`             | `handleAnswer`                                                  |
 | `dismiss`            | `handleDismiss` (the branch where the caller is not the author) |
+| `reopen`             | `handleReopen`                                                  |
 | `endorse_approve`    | `handleEndorseApprove`                                          |
 | `approve_permission` | `handleApprovePermission`                                       |
 | `teleport_abort`     | `handleTeleportAbort`                                           |

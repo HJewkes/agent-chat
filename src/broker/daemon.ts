@@ -62,6 +62,7 @@ import { installedCliPaths, lsofCwd, readPsTable, startReaper } from './reaper.j
 import { clearLaunchIdentity, PID_FILE_DELAY_ENV, RESTART_TOKEN_ENV } from '../launch-identity.js'
 import { restartLockHolder } from './restart-lock.js'
 import { startAgeOutSweep } from './age-out.js'
+import { startStaleAskerSweep } from './stale-asker.js'
 import { startBurndownKick } from './burndown-kick.js'
 import { brokerJobKick } from './job-kick.js'
 import { startOrphanSweep } from '../agents/orphan-sweep.js'
@@ -126,6 +127,7 @@ export async function startBroker(options: StartBrokerOptions = {}): Promise<net
   if (!isEphemeralHome(home())) socketServer.startIdleDoneRetire()
   const stopReaper = startBrokerReaper()
   const stopAgeOut = startAgeOutSweep(core)
+  const stopStaleAsker = startStaleAskerSweep(core)
   const stopOrphanSweep = startOrphanSweep(
     () => core.agents.roster({ includeRetired: true }),
     logEvent,
@@ -172,6 +174,7 @@ export async function startBroker(options: StartBrokerOptions = {}): Promise<net
       stopIdleWatch?.()
       stopReaper()
       stopAgeOut()
+      stopStaleAsker()
       stopOrphanSweep()
       stopProcessGuard()
       stopBurndownKick()

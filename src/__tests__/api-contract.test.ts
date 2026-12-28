@@ -87,6 +87,8 @@ const KINDS_AT_FREEZE = [
   // CC-1680, added through this test. Read receipts for chat_inbox and Codex delivery; rendered generically. Not subscribable.
   'inbox_read',
   'delivered_to_thread',
+  // CC-1777, added through this test. The human undoing a stale-asker close; rendered generically. Not subscribable.
+  'reopened',
 ]
 
 describe('SSE event names cover every EventKind', () => {

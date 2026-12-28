@@ -72,6 +72,11 @@ read time once older than `noticeTtlHours` in `~/.agent-chat/config.json`
 with no backfill. Questions, approvals, endorsements and kinded notices
 (`ready-to-merge`, `needs-grant`, `stalled`) stay until answered or dismissed.
 
+A session's question also closes, as `stale-asker`, once its asker is retired or has not
+been seen for more than 7 days. `agent-chat queue --closed` lists those and
+`agent-chat reopen <id>` puts one back for good. Service-label questions are exempt, and a
+seat's question closes on absence alone.
+
 Resolution is itself an event, so nothing is ever mutated or deleted. Two things
 follow that are worth having: a session's inbox now **survives a broker restart**,
 and an answer written to a session that has just died isn't lost — it's in the
@@ -280,6 +285,7 @@ human typed has none.
 agent-chat inbox                what your agents need from you
 agent-chat answer <id> <text>   answer; routes back to the asker
 agent-chat dismiss <id>         close an item without answering
+agent-chat reopen <id>          put a question closed as stale-asker back
 agent-chat approve <id> allow|deny
                                 answer an agent's permission prompt
 agent-chat send <to> <text>     message a session as the human
@@ -358,7 +364,7 @@ permission-request notification. The properties that matter:
 - a reply carries `in_reply_to` back to the original `msg_id`
 - a broadcast reaches everyone _except_ the sender
 - an inbox replays only what that session received, and survives a restart
-- a question leaves the queue when answered or dismissed, and only then
+- a question leaves the queue when answered or dismissed, or when its asker is gone
 - an answer routes back to the asker as a channel message
 - the question budget counts only _unanswered_ questions, per session
 - reserved names are refused, so no session can register as `human`

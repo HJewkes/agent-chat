@@ -201,7 +201,8 @@
                 "seat_ask_denied",
                 "inbox_shown",
                 "inbox_read",
-                "delivered_to_thread"
+                "delivered_to_thread",
+                "reopened"
               ]
             },
             "from": {

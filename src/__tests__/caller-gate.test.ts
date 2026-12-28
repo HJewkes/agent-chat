@@ -62,6 +62,7 @@ const CLASS_1: ClientMessage[] = [
   { t: 'human_send', to: 'peer', text: 'hello' },
   { t: 'answer', msgId: 'm-none', text: 'yes' },
   { t: 'dismiss', msgId: 'm-none' },
+  { t: 'reopen', msgId: 'm-none' },
   { t: 'endorse_approve', msgId: 'm-none', text: 'go', to: 'peer' },
   { t: 'approve_permission', msgId: 'm-none', behavior: 'allow' },
   { t: 'teleport_abort', name: 'peer' },

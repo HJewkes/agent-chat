@@ -4,6 +4,7 @@ import { createRequire } from 'node:module'
 import type { DatabaseSync as DatabaseSyncType, StatementSync } from 'node:sqlite'
 import { home } from '../paths.js'
 import type {
+  ClosedItem,
   DecidedItem,
   DecisionBasis,
   DeliveredMessage,
@@ -17,7 +18,9 @@ import { HUMAN, wakeSource, type CursoredMessage, type DecisionCitation } from '
 import { resolveNoticeTtlMs } from '../config.js'
 import { DECISION_AUDIT_MS, decidedText, overruleText } from './decisions.js'
 import { undeliveredHandoffs, type StoredHandoff } from './handoffs.js'
+import { CLOSED, UNDONE_CLOSES } from './closed-items.js'
 import { NOTICE_LIVE } from './notice-expiry.js'
+import { STALE_ASKER } from './stale-asker.js'
 import { newMsgId } from './msg-id.js'
 import { SEAT_HOLD_MARK } from './seat-hold.js'
 import { OWNER_CONTACT_SQL, PEER_WORK_SQL } from './event-store.js'
@@ -136,9 +139,6 @@ const BROKER_ACTOR = 'agent-chat'
  * disconnects, so age says nothing about whether anyone is waiting.
  */
 const AGES_OUT = `(kind != 'approval_request' OR ts > ? OR json_extract(meta, '$.source') = 'hook')`
-
-/** An item is closed once something references it as answered or dismissed. */
-const CLOSED = `SELECT ref FROM events WHERE kind IN ('answer','resolution') AND ref IS NOT NULL`
 
 /**
  * Questions the decider answered. Still open to the human, who may overrule,
@@ -751,6 +751,44 @@ export class EventLog implements EventStore {
       )
       .all(cutoff) as unknown as { msg_id: string }[]
     return rows.map(row => row.msg_id)
+  }
+
+  staleAskerCandidates(): QueueItem[] {
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM events
+         WHERE target = 'human' AND kind = 'question' AND json_extract(meta, '$.source') IS NOT 'service'
+           AND msg_id NOT IN (${CLOSED}) AND msg_id NOT IN (${DECIDED})
+           AND msg_id NOT IN (SELECT COALESCE(json_extract(meta, '$.item'), '') FROM events WHERE kind = 'reopened')
+         ORDER BY id ASC`,
+      )
+      .all() as unknown as Row[]
+    return rows.map(toQueueItem)
+  }
+
+  lastSeenAt(name: string): number | undefined {
+    const row = this.db.prepare(`SELECT MAX(ts) AS at FROM events WHERE actor = ?`).get(name) as unknown as {
+      at: number | null
+    }
+    return row.at ?? undefined
+  }
+
+  staleAskerClosed(): ClosedItem[] {
+    const rows = this.db
+      .prepare(
+        `SELECT q.*, c.msg_id AS close_id, c.ts AS closed_at, json_extract(c.meta, '$.reason') AS reason
+         FROM events c JOIN events q ON q.msg_id = c.ref AND q.kind = 'question'
+         WHERE c.kind = 'resolution' AND json_extract(c.meta, '$.status') = ?
+           AND c.msg_id NOT IN (${UNDONE_CLOSES})
+         ORDER BY c.id DESC`,
+      )
+      .all(STALE_ASKER) as unknown as (Row & { close_id: string; closed_at: number; reason: string })[]
+    return rows.map(row => ({
+      ...toQueueItem(row),
+      closeId: row.close_id,
+      closedAt: row.closed_at,
+      reason: row.reason,
+    }))
   }
 
   /** How many items of one kind this session has outstanding, for budgeting. */

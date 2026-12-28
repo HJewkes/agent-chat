@@ -18,6 +18,7 @@ export const FRAME_CLASSES: Readonly<Record<ClientMessage['t'], FrameClass>> = {
   human_send: 1,
   answer: 1,
   dismiss: 1,
+  reopen: 1,
   endorse_approve: 1,
   approve_permission: 1,
   teleport_abort: 1,

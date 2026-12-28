@@ -415,6 +415,8 @@ export const EVENT_KINDS = [
   'inbox_read',
   // CC-1680: the Codex supervisor handed a spooled message to its thread. Written by `codex run`, never the broker.
   'delivered_to_thread',
+  // CC-1777: the human undid a `stale-asker` close. `ref` is the close's msg_id, `meta.item` the question's. Not subscribable.
+  'reopened',
 ] as const
 
 export type EventKind = (typeof EVENT_KINDS)[number]
@@ -739,6 +741,14 @@ export interface QueueItem {
   meta: Record<string, string>
 }
 
+/** A question the broker closed as `stale-asker` (CC-1777). `closeId` is the close's own msg_id. */
+export interface ClosedItem extends QueueItem {
+  closeId: string
+  closedAt: number
+  /** `retired` or `absent`. */
+  reason: string
+}
+
 /**
  * Names an agent-teams isolation strategy, and where a spawned agent's process
  * is presented. Runtime arrays rather than bare type unions for the same reason
@@ -979,7 +989,8 @@ export type ClientMessage =
   | { t: 'inbox'; limit: number; after?: string }
   | ({ t: 'ask'; text: string } & ItemShape)
   | ({ t: 'notify'; text: string } & Pick<ItemShape, 'kind' | 'task'>)
-  | { t: 'queue' }
+  /** `closed` (CC-1777) adds the questions closed as `stale-asker` to the reply. */
+  | { t: 'queue'; closed?: boolean }
   | { t: 'answer'; msgId: string; text: string; channel?: AnswerChannel }
   /**
    * The decider answering an open `question` (autonomy slice 3). Accepted only
@@ -988,6 +999,8 @@ export type ClientMessage =
    */
   | ({ t: 'decided'; msgId: string; text: string } & DecisionCitation)
   | { t: 'dismiss'; msgId: string }
+  /** CC-1777: the human putting a question closed as `stale-asker` back in the queue. */
+  | { t: 'reopen'; msgId: string }
   /**
    * Compose a message for `to` and put it to the human for endorsement. It is
    * NOT sent: the text is stored, the human is shown those exact bytes, and only
@@ -1491,7 +1504,7 @@ export type ServerMessage =
   | { t: 'tag_result'; ok: boolean; reason?: string; subject?: string; tags: SessionTag[] }
   | { t: 'inbox_result'; messages: DeliveredMessage[]; truncated?: boolean; error?: string }
   /** `decided` lists questions the decider answered in the last 24 hours, for the human to audit. */
-  | { t: 'queue_result'; items: QueueItem[]; decided?: DecidedItem[] }
+  | { t: 'queue_result'; items: QueueItem[]; decided?: DecidedItem[]; closed?: ClosedItem[] }
   | { t: 'decided_result'; ok: boolean; reason?: string; code?: DecidedRefusal }
   | { t: 'answer_result'; ok: boolean; reason?: string }
   | { t: 'history_result'; items: QueueItem[] }

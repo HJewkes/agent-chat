@@ -12,6 +12,8 @@ Human commands:
   queue [options]            read the human queue; read-only, it cannot answer, approve or endorse
   answer <id> <text...>      answer a question; routes back to the asker
   dismiss <id>               close an item without answering, or decline an endorsement
+  reopen <id>                put a question closed as stale-asker back in the queue; `queue
+                             --closed` lists them
   approve <id> <allow|deny>  answer an agent's permission prompt from here
   endorse [options] <id>     approve a composed message; delivers it with your authority
   digest [options]           morning digest: asks, decisions, done, stalled, spend and next picks
@@ -76,6 +78,7 @@ read the human queue; read-only, it cannot answer, approve or endorse
 
 Options:
   --questions  only open questions
+  --closed     questions closed as stale-asker, for `reopen`
   --json       print one JSON object: { items }
   -h, --help   display help for command
 
@@ -91,6 +94,14 @@ Options:
 Usage: agent-chat dismiss [options] <id>
 
 close an item without answering, or decline an endorsement
+
+Options:
+  -h, --help  display help for command
+
+=== agent-chat reopen
+Usage: agent-chat reopen [options] <id>
+
+put a question closed as stale-asker back in the queue; `queue --closed` lists them
 
 Options:
   -h, --help  display help for command
