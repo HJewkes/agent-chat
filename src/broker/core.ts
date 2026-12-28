@@ -22,7 +22,7 @@ import {
 import { loadSeatPolicy } from '../agents/seat-policy.js'
 import { policySeat } from '../agents/seat-root.js'
 import {
-  seatHolders,
+  seatClaims,
   singleInstanceRefusal,
   type SingleInstanceRequest,
 } from '../agents/seats/single-instance.js'
@@ -302,37 +302,26 @@ export class BrokerCore<C = Conn> {
 
   /** TP-5768: a registration under a policy seat's name while another identity holds it. */
   private registerSeatRefusal(msg: RegisterMessage): string | undefined {
-    if (msg.agentId === undefined)
-      return this.seatSingleInstanceRefusal(
-        msg.name,
-        'register-adopted',
-        this.agents.bySession(msg.sessionId ?? '')?.agentId,
-      )
-    const teleportFrom = this.agents.get(msg.agentId)?.teleportFrom
-    return this.seatSingleInstanceRefusal(msg.name, 'register-agentId', msg.agentId, teleportFrom)
+    if (msg.agentId !== undefined)
+      return this.seatSingleInstanceRefusal(msg.name, 'register-agentId', msg.agentId)
+    const self = this.agents.bySession(msg.sessionId ?? '')?.agentId
+    return this.seatSingleInstanceRefusal(msg.name, 'register-adopted', self)
   }
 
   /** TP-5768: the single-instance guard for a policy seat, under `seatSingleInstance.mode`. */
-  seatSingleInstanceRefusal(
-    name: string,
-    request: SingleInstanceRequest,
-    self?: string,
-    teleportFrom?: string,
-  ): string | undefined {
+  seatSingleInstanceRefusal(name: string, request: SingleInstanceRequest, self?: string): string | undefined {
     return singleInstanceRefusal(resolveSeatSingleInstanceMode(), () => ({
       name,
       isPolicySeat: policySeat(loadSeatPolicy(), name) !== undefined,
-      holders: seatHolders(this.agents.roster(), name, this.boundIds(name)),
+      claims: seatClaims(this.agents.roster(), name, this.boundId(name), this.events.agentEvents()),
       request,
       self,
-      teleportFrom,
     }))
   }
 
-  private boundIds(name: string): Set<string> {
+  private boundId(name: string): string | undefined {
     const conn = this.registry.connFor(name)
-    const agentId = conn === undefined ? undefined : this.registry.entryFor(conn)?.agentId
-    return new Set(agentId === undefined ? [] : [agentId])
+    return conn === undefined ? undefined : this.registry.entryFor(conn)?.agentId
   }
 
   /** CC-1614: `launch` only for an id `claimable()` accepted above; a session-id match is not checked against the name. */

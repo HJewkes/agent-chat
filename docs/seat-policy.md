@@ -82,11 +82,22 @@ file. Set it in `~/.agent-chat/config.json`, read per spawn and per registration
 - `shadow`: logs `seat_single_instance_would_refuse {name, holder, request}` and admits.
 - `enforce`: refuses with `seat name held by <agentId>`.
 
-A holder is any non-retired identity under the name that the lease counts, plus an adopted one that
-is attached (`live` in the log, or bound to the name's current connection). The identity itself
-re-registering is admitted, as is a teleport successor (its broker-derived `teleport_from`). A name
-not listed in this file is never checked. An adopted identity left `live` by a broker that died
-without writing its detach counts as a holder until it detaches or is retired.
+The guard names one incumbent among the unretired identities under the name and refuses everyone else:
+
+- The identity that attached last is the incumbent, whether it was launched or hand-started.
+- A hand-started identity that has detached holds nothing by itself. Beside a launched identity it
+  stays the incumbent only until the broker spawns or resumes that identity after its last attach.
+  A name derived from the session's directory never outranks a launched identity.
+- An identity that failed to start is ignored.
+
+So an identity registering again is admitted only while it is the incumbent. If a hand-started and a
+launched identity are both unretired, one is admitted and the refusal names it; retire the one that
+should not hold the seat. Until a teleport successor first attaches, it and its predecessor count as
+one holder and either may register, including a predecessor that a remote teleport retired while it
+was still running. After that attach only the successor is the incumbent.
+
+A name not listed in this file is never checked. An adopted identity left `live` by a broker that
+died without writing its detach still counts as attached until it detaches or is retired.
 
 ## What the tools show
 

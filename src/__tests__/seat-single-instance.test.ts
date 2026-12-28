@@ -7,7 +7,7 @@ import { EventLog } from '../broker/event-log.js'
 import { Registry } from '../broker/registry.js'
 import * as log from '../broker/log.js'
 import { Supervisor, type SpawnOutcome } from '../agents/supervisor.js'
-import { singleInstanceVerdict } from '../agents/seats/single-instance.js'
+import { singleInstanceVerdict, type SeatClaim } from '../agents/seats/single-instance.js'
 import type { ClientMessage } from '../protocol.js'
 import { autoAttach } from './broker-harness.js'
 
@@ -123,15 +123,24 @@ function setMode(mode: string): void {
 
 /** A hand-started session holding `name`, still `live` in the log after a broker restart it has not reconnected to. */
 function adoptedAcrossRestart(name: string): string {
+  const { agentId } = handStarted(name)
+  restartBroker()
+  return agentId
+}
+
+function handStarted(name = SEAT, sessionId = 'session-hand-1'): { conn: Conn; agentId: string } {
   const conn = newConn()
-  expect(core.register(conn, frame(name, 'session-hand-1')).ok).toBe(true)
-  const agentId = core.registry.entryFor(conn)?.agentId as string
+  expect(core.register(conn, frame(name, sessionId)).ok).toBe(true)
+  return { conn, agentId: core.registry.entryFor(conn)?.agentId as string }
+}
+
+/** A new broker over the same log, with no connections and no detach rows, as after a crash. */
+function restartBroker(): void {
   stopAutoAttach()
   sup.close()
   core = new BrokerCore(() => undefined, { events, registry: new Registry<Conn>() })
   stopAutoAttach = autoAttach(core)
   start()
-  return agentId
 }
 
 /** The seat as the broker launched it, then detached. */
@@ -145,8 +154,9 @@ async function detachedLaunch(): Promise<string> {
   return agentId
 }
 
-/** A broker-written identity under the seat's name, optionally a teleport successor of `from`. */
+/** A broker-written identity under the seat's name that never attaches, optionally a teleport successor of `from`. */
 function mintUnderSeat(agentId: string, from?: string): void {
+  stopAutoAttach()
   core.append({
     kind: 'agent_spawned',
     actor: 'human',
@@ -229,6 +239,138 @@ describe('mode shadow', () => {
   })
 })
 
+/** A remote teleport that never landed: the predecessor is retired but its session runs on. */
+async function strandedPredecessor(): Promise<string> {
+  const predecessor = await detachedLaunch()
+  mintUnderSeat('successor-1', predecessor)
+  core.append({ kind: 'agent_stood_down', actor: SEAT, ref: predecessor })
+  core.append({ kind: 'agent_retired', actor: 'agent-chat', target: SEAT, ref: predecessor })
+  return predecessor
+}
+
+/** Gap 2 from before `enforce`: a hand-started session took the seat from its detached launched holder. */
+async function handStartedOverLaunch(): Promise<{ launched: string; adopted: string; conn: Conn }> {
+  setMode('off')
+  const launched = await detachedLaunch()
+  const { conn, agentId } = handStarted()
+  return { launched, adopted: agentId, conn }
+}
+
+describe.each(['shadow', 'enforce'])('several identities under the seat, mode %s', mode => {
+  let spy: { mock: { calls: unknown[][] } }
+
+  beforeEach(() => {
+    setMode(mode)
+    spy = vi.spyOn(log, 'logEvent')
+  })
+
+  /** Refused under `enforce`; admitted with one row naming the holder under `shadow`. */
+  const expectRefused = (result: { ok: boolean; reason?: string }, holder: string, request: string): void => {
+    if (mode === 'enforce')
+      return expect(result).toEqual({ ok: false, reason: `seat name held by ${holder}` })
+    expect(result.ok).toBe(true)
+    expect(wouldRefuseRows(spy)).toEqual([{ name: SEAT, holder, request }])
+  }
+
+  const expectAdmitted = (sessionId: string, agentId?: string): void => {
+    expect(core.register(newConn(), frame(SEAT, sessionId, agentId))).toEqual({ ok: true })
+    expect(wouldRefuseRows(spy)).toEqual([])
+  }
+
+  it('readmits a stranded teleport predecessor after a broker restart', async () => {
+    const predecessor = await strandedPredecessor()
+    restartBroker()
+
+    expectAdmitted('session-launch', predecessor)
+  })
+
+  it('refuses a hand-started session while a stranded predecessor is away', async () => {
+    await strandedPredecessor()
+
+    const result = core.register(newConn(), frame(SEAT, 'session-hand-2'))
+
+    expectRefused(result, 'successor-1', 'register-adopted')
+  })
+
+  it('readmits a launched predecessor while its successor is still spawning', async () => {
+    const predecessor = await detachedLaunch()
+    mintUnderSeat('successor-1', predecessor)
+
+    expectAdmitted('session-launch', predecessor)
+  })
+
+  it('readmits a hand-started predecessor while its successor is still spawning', () => {
+    const { conn, agentId } = handStarted()
+    core.drop(conn)
+    mintUnderSeat('successor-1', agentId)
+
+    expectAdmitted('session-hand-1')
+  })
+
+  it('refuses the predecessor once its successor has attached', async () => {
+    const predecessor = await detachedLaunch()
+    mintUnderSeat('successor-1', predecessor)
+    const successor = newConn()
+    expect(core.register(successor, frame(SEAT, 'session-teleport', 'successor-1')).ok).toBe(true)
+    core.drop(successor)
+
+    const result = core.register(newConn(), frame(SEAT, 'session-launch', predecessor))
+
+    expectRefused(result, 'successor-1', 'register-agentId')
+  })
+
+  it.each(['live', 'detached'])(
+    'admits the hand-started session that took the seat last, its row %s',
+    async state => {
+      const { conn } = await handStartedOverLaunch()
+      if (state === 'detached') core.drop(conn)
+      else restartBroker()
+      setMode(mode)
+
+      expectAdmitted('session-hand-1')
+    },
+  )
+
+  it.each(['live', 'detached'])(
+    'refuses the launched identity a hand-started session replaced, that row %s',
+    async state => {
+      const { launched, adopted, conn } = await handStartedOverLaunch()
+      if (state === 'detached') core.drop(conn)
+      else restartBroker()
+      setMode(mode)
+
+      const result = core.register(newConn(), frame(SEAT, 'session-launch', launched))
+
+      expectRefused(result, adopted, 'register-agentId')
+    },
+  )
+
+  it('gives the seat back to a launched identity resumed after the hand-started one left', async () => {
+    const { launched, conn } = await handStartedOverLaunch()
+    core.drop(conn)
+    core.append({ kind: 'agent_resumed', actor: 'human', target: SEAT, ref: launched })
+    setMode(mode)
+
+    expectAdmitted('session-launch', launched)
+  })
+
+  it('holds a landed teleport successor to the same rule as any launched identity', async () => {
+    setMode('off')
+    const predecessor = await strandedPredecessor()
+    const successor = newConn()
+    expect(core.register(successor, frame(SEAT, 'session-teleport', 'successor-1')).ok).toBe(true)
+    core.drop(successor)
+    const { conn, agentId } = handStarted()
+    core.drop(conn)
+    setMode(mode)
+
+    const result = core.register(newConn(), frame(SEAT, 'session-teleport', 'successor-1'))
+
+    expect(core.agents.get(predecessor)?.state).toBe('retired')
+    expectRefused(result, agentId, 'register-agentId')
+  })
+})
+
 describe('mode enforce', () => {
   beforeEach(() => setMode('enforce'))
 
@@ -277,7 +419,16 @@ describe('mode enforce', () => {
 })
 
 describe('singleInstanceVerdict', () => {
-  const base = { name: SEAT, isPolicySeat: true, holders: [{ agentId: 'held-1' }], request: 'spawn' as const }
+  const claim = (over: Partial<SeatClaim> = {}): SeatClaim => ({
+    agentId: 'held-1',
+    launched: true,
+    attached: false,
+    provisional: false,
+    attachedAt: 2,
+    launchedAt: 1,
+    ...over,
+  })
+  const base = { name: SEAT, isPolicySeat: true, claims: [claim()], request: 'spawn' as const }
 
   it('refuses a policy seat another identity holds', () => {
     expect(singleInstanceVerdict(base)).toEqual({
@@ -287,13 +438,30 @@ describe('singleInstanceVerdict', () => {
     })
   })
 
-  it('admits the holder itself, a teleport hand-over, and a name that is no policy seat', () => {
+  it('admits the holder itself, and anyone under a name that is no policy seat', () => {
     expect(singleInstanceVerdict({ ...base, request: 'register-agentId', self: 'held-1' }).verdict).toBe(
       'admit',
     )
-    expect(
-      singleInstanceVerdict({ ...base, request: 'register-agentId', teleportFrom: 'held-1' }).verdict,
-    ).toBe('admit')
     expect(singleInstanceVerdict({ ...base, isPolicySeat: false }).verdict).toBe('admit')
+  })
+
+  it('lets no directory-derived name displace the launched holder', () => {
+    const visitor = claim({
+      agentId: 'visitor-1',
+      launched: false,
+      attached: true,
+      provisional: true,
+      attachedAt: 9,
+    })
+
+    const verdict = singleInstanceVerdict({ ...base, claims: [claim(), visitor], self: 'held-1' })
+
+    expect(verdict.verdict).toBe('admit')
+  })
+
+  it('leaves a seat free once only a detached hand-started identity remains', () => {
+    const gone = claim({ launched: false })
+
+    expect(singleInstanceVerdict({ ...base, claims: [gone] }).verdict).toBe('admit')
   })
 })
