@@ -66,6 +66,39 @@ the seat's next spawn request with no broker restart. A ceiling profile whose fi
 broker start (CC-1094 drift) is refused whatever `profileDrift` says, because the ceiling trusts the
 profile by name. A profile outside the ceiling is refused with a reason naming the policy file.
 
+## One holder per seat (`seatSingleInstance.mode`)
+
+The name lease counts only identities the broker launched, so on its own it lets a broker spawn take
+a seat's name from a hand-started holder whose socket is not up (after a broker restart, say), and
+lets a hand-started session register a seat's name while the launched holder is detached. The
+single-instance guard (`src/agents/seats/single-instance.ts`) closes both for names listed in this
+file. Set it in `~/.agent-chat/config.json`, read per spawn and per registration:
+
+```json
+{ "seatSingleInstance": { "mode": "shadow" } }
+```
+
+- `off` (the default, and the fallback for an invalid value, logged as `config_invalid`): no check.
+- `shadow`: logs `seat_single_instance_would_refuse {name, holder, request}` and admits.
+- `enforce`: refuses with `seat name held by <agentId>`.
+
+The guard names one incumbent among the unretired identities under the name and refuses everyone else:
+
+- The identity that attached last is the incumbent, whether it was launched or hand-started.
+- A hand-started identity that has detached holds nothing by itself. Beside a launched identity it
+  stays the incumbent only until the broker spawns or resumes that identity after its last attach.
+  A name derived from the session's directory never outranks a launched identity.
+- An identity that failed to start is ignored.
+
+So an identity registering again is admitted only while it is the incumbent. If a hand-started and a
+launched identity are both unretired, one is admitted and the refusal names it; retire the one that
+should not hold the seat. Until a teleport successor first attaches, it and its predecessor count as
+one holder and either may register, including a predecessor that a remote teleport retired while it
+was still running. After that attach only the successor is the incumbent.
+
+A name not listed in this file is never checked. An adopted identity left `live` by a broker that
+died without writing its detach still counts as attached until it detaches or is retired.
+
 ## What the tools show
 
 - `agent_list` marks a row `root seat (seat-policy.json)` when its name is listed, its profile is in

@@ -13,7 +13,19 @@ import {
 } from '../protocol.js'
 import { checkDecision, decidedText, overruleText } from './decisions.js'
 import { AgentLog } from '../agents/identity.js'
-import { resolveClaimWake, resolveReportBatchMs, resolveSeatSteward } from '../config.js'
+import {
+  resolveClaimWake,
+  resolveReportBatchMs,
+  resolveSeatSingleInstanceMode,
+  resolveSeatSteward,
+} from '../config.js'
+import { loadSeatPolicy } from '../agents/seat-policy.js'
+import { policySeat } from '../agents/seat-root.js'
+import {
+  seatClaims,
+  singleInstanceRefusal,
+  type SingleInstanceRequest,
+} from '../agents/seats/single-instance.js'
 import { logEvent } from './log.js'
 import { EventLog, isReport, isTerminalReport } from './event-log.js'
 import { ReportBatcher, type Unpushed } from './report-batch.js'
@@ -257,6 +269,11 @@ export class BrokerCore<C = Conn> {
       logEvent('register_rejected', { name: msg.name, agentId: msg.agentId, reason: claim.reason })
       return { ok: false, reason: claim.reason }
     }
+    const seatHeld = this.registerSeatRefusal(msg)
+    if (seatHeld !== undefined) {
+      logEvent('register_rejected', { name: msg.name, agentId: msg.agentId, reason: seatHeld })
+      return { ok: false, reason: seatHeld }
+    }
     // Deliberately NOT the resolved identity below: only an agent id the broker
     // minted and handed over in an environment may take a live name away from its
     // holder. A session id is merely evidence of which Claude Code process this
@@ -292,6 +309,30 @@ export class BrokerCore<C = Conn> {
       })
     }
     return { ok: true }
+  }
+
+  /** TP-5768: a registration under a policy seat's name while another identity holds it. */
+  private registerSeatRefusal(msg: RegisterMessage): string | undefined {
+    if (msg.agentId !== undefined)
+      return this.seatSingleInstanceRefusal(msg.name, 'register-agentId', msg.agentId)
+    const self = this.agents.bySession(msg.sessionId ?? '')?.agentId
+    return this.seatSingleInstanceRefusal(msg.name, 'register-adopted', self)
+  }
+
+  /** TP-5768: the single-instance guard for a policy seat, under `seatSingleInstance.mode`. */
+  seatSingleInstanceRefusal(name: string, request: SingleInstanceRequest, self?: string): string | undefined {
+    return singleInstanceRefusal(resolveSeatSingleInstanceMode(), () => ({
+      name,
+      isPolicySeat: policySeat(loadSeatPolicy(), name) !== undefined,
+      claims: seatClaims(this.agents.roster(), name, this.boundId(name), this.events.agentEvents()),
+      request,
+      self,
+    }))
+  }
+
+  private boundId(name: string): string | undefined {
+    const conn = this.registry.connFor(name)
+    return conn === undefined ? undefined : this.registry.entryFor(conn)?.agentId
   }
 
   /** CC-1614: `launch` only for an id `claimable()` accepted above; a session-id match is not checked against the name. */

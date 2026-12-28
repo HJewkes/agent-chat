@@ -21,7 +21,8 @@ import { crashLoopOf } from './crash-loop.js'
  */
 
 /** Which row carries the agent id, by kind: the spawn row mints it, the rest cite it. */
-const agentIdOf = (row: AgentEventRow): string | null => (row.kind === 'agent_spawned' ? row.msgId : row.ref)
+export const agentIdOf = (row: AgentEventRow): string | null =>
+  row.kind === 'agent_spawned' ? row.msgId : row.ref
 
 const numberOrUndefined = (raw: string | undefined): number | undefined => {
   if (raw === undefined) return undefined
