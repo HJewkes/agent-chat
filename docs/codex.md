@@ -39,6 +39,27 @@ For a Codex that `codex run` does not supervise (CC-1765):
   Undelivered messages stay in the broker, where `chat_inbox` finds those sent to the name
   the session holds now.
 
+### Sub-agents have no session
+
+A sub-agent thread gets its own MCP server, but it is not a session (CC-1773). Codex sends a
+`_meta.sessionId` with each tool call: a main thread's equals its thread id, a user's fork
+included, and a sub-agent's is its root thread's. When the two differ:
+
+- **The server leaves the bus before the tool runs.** It gives up the derived name it took at
+  start, so `chat_list` does not show it and `codex queue` never wakes it. Until that first
+  call it can be listed for a moment. Codex starts a sub-agent's server only for its first tool
+  call, so a sub-agent that makes none has no server and no row.
+- **Only read tools run:** `chat_list`, `chat_activity`, `chat_transcript`, `agent_list`,
+  `agent_logs`, `agent_profiles`, `session_budget` and `operator_brief`.
+- **`chat_inbox` says there is no inbox.** The parent's messages are neither shown nor used up.
+- **Every other tool is refused, `chat_send` included,** and the answer says to report to the
+  parent, which can send. The broker takes a connection without a name for the human, so a
+  sub-agent's message would otherwise carry the wrong sender.
+
+A call without a usable `sessionId` counts as a main thread's. Under `agent-chat codex run`
+none of this applies. From the code, a sub-agent there would still register under a derived name;
+that is UNVERIFIED on a live Codex.
+
 ## Delivery by `codex queue`
 
 For the same sessions, those `codex run` does not supervise, the MCP server hands each spooled
@@ -193,11 +214,12 @@ options go to `codex app-server`.
 ## S6: the live wake probe
 
 `AGENT_CHAT_LIVE=1 node scripts/codex-listen-live.mjs` runs the real `codex` binary under
-`agent-chat codex run`, and once as a plain app-server with two threads, against a mock Responses server, with a scratch HOME, `CODEX_HOME`
+`agent-chat codex run`, and as a plain app-server with two threads and with sub-agents, against a mock Responses server, with a scratch HOME, `CODEX_HOME`
 and `AGENT_CHAT_HOME`, and with hooks trusted only in the scratch home. Run `npm run build`
 first. It exits non-zero if an assertion fails. The probe names every run, since `codex run`
 requires `--name` (CC-1684). The first five rows are from
-the run of 2026-10-30 and the last two from 2026-12-27, when all seven passed.
+the run of 2026-10-30, the next two from 2026-12-27, and the last from 2026-12-28, when all eight
+passed. That one also passed on codex-cli 0.180.0.
 
 | Assertion      | Pass means                                                                                                                                                              | Basement, codex-cli 0.162.1                                               |
 | -------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------- |
@@ -208,6 +230,7 @@ the run of 2026-10-30 and the last two from 2026-12-27, when all seven passed.
 | Failure path   | With the app-server killed, the supervisor exits non-zero, the pid dir goes, records move to `codex-pending/<name>`, and the next run under the name delivers each once | PASS (CC-1683, ac#1315): exit 137, 2 records kept, 1 copy in the next run |
 | Two threads    | Each thread's message starts one turn in that thread only, as user text under the peer header                                                                           | PASS, about 9 s each                                                      |
 | Busy thread    | A message sent mid-turn, with `chat_inbox` called in that turn, is one line there and arrives once in the next turn                                                     | PASS                                                                      |
+| Sub-agents     | Of a thread and three sub-agents, two of which call agent-chat, only the thread is in `chat_list`, and a message to it reaches it alone                                 | PASS                                                                      |
 
 Findings from the run:
 

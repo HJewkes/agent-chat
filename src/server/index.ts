@@ -506,9 +506,10 @@ export function serveTools(mcp: Server, handler: ToolHandler, onThread?: ThreadB
   mcp.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: [...TOOL_DEFINITIONS] }))
   mcp.setRequestHandler(CallToolRequestSchema, async request => {
     // CC-1765: before the tool, so the tool already runs under the thread's own identity.
-    await onThread?.(request.params._meta?.threadId)
+    const { threadId, sessionId } = request.params._meta ?? {}
+    const caller = await onThread?.(threadId, sessionId)
     try {
-      return await handler.handle(request.params.name, request.params.arguments ?? {})
+      return await handler.handle(request.params.name, request.params.arguments ?? {}, caller)
     } catch (err) {
       return { content: [{ type: 'text' as const, text: `Error: ${(err as Error).message}` }] }
     }
@@ -758,10 +759,13 @@ export async function startMcpServer(): Promise<void> {
     readopt: async () => (spawned ? undefined : readopt(broker, currentSessionHost())),
     onRegistered: name => handler.adoptRegistered(name),
   })
-  const onThread: ThreadBinder = async threadId => {
-    await bindThread(threadId)
+  let onlySubagents = false
+  const onThread: ThreadBinder = async (threadId, sessionId) => {
+    const caller = await bindThread(threadId, sessionId)
+    onlySubagents = caller === 'subagent' && currentCodexThread() === undefined
     // Binding releases what waited for a thread, and any later call retries what failed.
-    queue?.soon()
+    if (caller === 'main') queue?.soon()
+    return caller
   }
   serveTools(mcp, handler, unsupervised ? onThread : undefined)
   startParkAdvisor(mcp, broker, handler)
@@ -774,6 +778,8 @@ export async function startMcpServer(): Promise<void> {
       }
       // Read again: a tool call may have named this Codex thread while the broker was away.
       const name = await joinAsSession(broker, currentSessionHost(), requested)
+      // CC-1773: a sub-agent called while the broker was away, so there was nothing to give up then.
+      if (onlySubagents) return broker.leave()
       if (name !== undefined) handler.adoptIfUnnamed(name)
     }
     joinWhenBrokerAppears(broker, join)

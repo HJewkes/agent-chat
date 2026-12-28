@@ -30,7 +30,8 @@ const threadId = (n: number): string => `01a00000-0000-7000-8000-00000000000${n}
 
 interface CodexThread {
   pid: number
-  call: (tool: string, args?: Record<string, unknown>, thread?: string) => Promise<string>
+  /** `session` is the root thread's id; a main thread's own by default, as Codex sends it. */
+  call: (tool: string, args?: Record<string, unknown>, thread?: string, session?: string) => Promise<string>
   close: () => Promise<void>
 }
 
@@ -49,8 +50,8 @@ async function startServer(env: Record<string, string> = {}): Promise<CodexThrea
   const pid = transport.pid as number
   const thread: CodexThread = {
     pid,
-    call: async (tool, args = {}, id) => {
-      const _meta = id === undefined ? {} : { _meta: { threadId: id } }
+    call: async (tool, args = {}, id, session = id) => {
+      const _meta = id === undefined ? {} : { _meta: { threadId: id, sessionId: session } }
       const result = await client.callTool({ name: tool, arguments: args, ..._meta })
       return JSON.stringify(result.content)
     },
@@ -310,6 +311,102 @@ describe('delivery by `codex queue`', () => {
     expect(inbox).toContain('sent to the derived name')
     expect(codex.calls()).toEqual([])
   })
+})
+
+describe('a sub-agent of a Codex thread', () => {
+  const PARENT = threadId(1)
+  const CHILD = threadId(2)
+
+  /** A named parent, and a child whose server has just been started for its first call. */
+  async function family(name: string) {
+    const parent = await startServer()
+    await parent.call('chat_register', { name }, PARENT)
+    const child = await startServer()
+    const asChild = (tool: string, args = {}) => child.call(tool, args, CHILD, PARENT)
+    return { parent, child, asChild }
+  }
+
+  const here = async () => (await sessions()).filter(s => s.cwd === WORK).map(s => s.name)
+
+  it('leaves the roster at its first call, which still answers, and leaves no identity', async () => {
+    // Catches: a child that stays under the name its server registered at start.
+    const { asChild } = await family('cx-parent')
+    const before = (await identities()).length
+
+    const listed = await asChild('chat_list')
+
+    expect(listed).toContain('cx-parent')
+    await expect.poll(here).toEqual(['cx-parent'])
+    expect(await identities()).toHaveLength(before)
+  })
+
+  it('is told it has no inbox, while the message still wakes the parent once', async () => {
+    // Catches: a child that reads or uses up its parent's mail, or is woken by `codex queue` itself.
+    codex.mode('accept')
+    const { asChild } = await family('cx-mailed')
+    await asChild('chat_list')
+    await send('cx-mailed', 'for the parent')
+
+    const inbox = await asChild('chat_inbox')
+
+    expect(inbox).toContain('sub-agent')
+    expect(inbox).not.toContain('for the parent')
+    await expect.poll(() => codex.calls().length, { timeout: 5_000 }).toBe(1)
+    await pause(PAST_DEBOUNCE_MS)
+    expect(codex.calls().map(call => call.thread)).toEqual([PARENT])
+  })
+
+  it('cannot send, register or answer for the human, whom an unregistered caller would pass for', async () => {
+    // Catches: leaving the bus without closing the tools that the broker then credits to the human.
+    const { asChild } = await family('cx-sender')
+
+    for (const [tool, args] of [
+      ['chat_send', { to: 'peer', text: 'from the child' }],
+      ['chat_register', { name: 'cx-child' }],
+      ['chat_decide', { msg_id: 'm1', answer: 'yes' }],
+      ['agent_spawn', { name: 'x', brief: 'y' }],
+    ] as const)
+      expect(await asChild(tool, args)).toContain('sub-agent')
+
+    await expect.poll(here).toEqual(['cx-sender'])
+    const { messages } = (await broker.request({ t: 'inbox', limit: 50 }, 'inbox_result')) as Extract<
+      ServerMessage,
+      { t: 'inbox_result' }
+    >
+    expect(messages.map(m => m.text)).not.toContain('from the child')
+  })
+})
+
+describe('a sub-agent called while no broker is running', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'ac-codex-late-'))
+  afterAll(async () => {
+    await reapBroker(home)
+    fs.rmSync(home, { recursive: true, force: true })
+  })
+
+  it('is off the roster once the broker appears', async () => {
+    // Catches: a late join that registers the child, which had nothing to give up when it called.
+    const env = { AGENT_CHAT_HOME: home, AGENT_CHAT_NO_AUTOSTART: '1' }
+    const child = await startServer(env)
+    expect(await child.call('chat_list', {}, threadId(2), threadId(1))).toContain('not connected')
+
+    spawn(process.execPath, [CLI, 'broker'], {
+      env: { ...process.env, AGENT_CHAT_HOME: home },
+      detached: true,
+      stdio: 'ignore',
+    }).unref()
+    await expect
+      .poll(() => fs.readFileSync(path.join(home, 'broker.log'), 'utf8'), { timeout: 15_000 })
+      .toContain('broker_wait_ended')
+    await pause(PAST_DEBOUNCE_MS)
+
+    // Asked by another thread, since a further call of the child's own would make it leave.
+    const other = await startServer(env)
+    await other.call('chat_register', { name: 'cx-other' }, threadId(3))
+    const listed = await other.call('chat_list', {}, threadId(3))
+    expect(listed).toContain('cx-other')
+    expect(listed.split(WORK)).toHaveLength(2)
+  }, 30_000)
 })
 
 describe('a Codex under `codex run`', () => {

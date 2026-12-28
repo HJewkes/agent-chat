@@ -6,7 +6,7 @@ import { cliEntry, codexThreadDir } from '../paths.js'
 import type { ServerMessage } from '../protocol.js'
 import { isAlive } from '../suite-slots.js'
 import { carrySpooledMail } from './carried-mail.js'
-import { codexThreadSessionId, hostMarker, setCodexThread } from './host.js'
+import { codexThreadSessionId, currentCodexThread, hostMarker, setCodexThread } from './host.js'
 import { codexInboxSpoolDir, codexThreadSpoolDir } from './inbox-spool.js'
 
 /**
@@ -98,11 +98,27 @@ export function codexSpoolDirs(hostPid: number, threadId: unknown): string[] {
 
 const UUID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 
-/** Told the raw `_meta.threadId` of each tool call; settles once the session is registered under it. */
-export type ThreadBinder = (threadId: unknown) => Promise<void>
+const isUuid = (id: unknown): id is string => typeof id === 'string' && UUID.test(id)
+
+export type CodexCaller = 'main' | 'subagent'
+
+/**
+ * Told the raw `_meta.threadId` and `_meta.sessionId` of each tool call. Settles with who called, once a
+ * main thread is registered under its id, or a sub-agent's server has left the bus.
+ */
+export type ThreadBinder = (threadId: unknown, sessionId?: unknown) => Promise<CodexCaller>
+
+/**
+ * CC-1773: a sub-agent's session id is its root thread's, while a main thread's, a fork's included, is
+ * its own (seen on 0.162.1 and 0.180.0). Without a usable pair the caller counts as a main thread.
+ */
+const callerOf = (threadId: unknown, sessionId: unknown): CodexCaller =>
+  isUuid(threadId) && isUuid(sessionId) && threadId.toLowerCase() !== sessionId.toLowerCase()
+    ? 'subagent'
+    : 'main'
 
 export interface ThreadBinderDeps {
-  broker: Pick<BrokerClient, 'request' | 'heldRegistration' | 'holdRegistration'>
+  broker: Pick<BrokerClient, 'request' | 'heldRegistration' | 'holdRegistration' | 'leave'>
   hostPid: number | undefined
   /** Reclaim the name the log has for this thread; undefined when it has none. */
   readopt: () => Promise<string | undefined>
@@ -156,12 +172,27 @@ async function bind(deps: ThreadBinderDeps, threadId: string): Promise<void> {
   if ((reply as Extract<ServerMessage, { t: 'register_result' }>).ok) deps.onRegistered(held.name)
 }
 
+/**
+ * CC-1773: take back what this server registered at start, before any call could say it serves a
+ * sub-agent. A server that also carries a main thread keeps that thread's registration.
+ */
+async function leaveBus({ broker }: ThreadBinderDeps): Promise<void> {
+  const held = broker.heldRegistration()
+  if (held === undefined || currentCodexThread() !== undefined) return
+  logEvent('codex_subagent_left', { pid: process.pid, name: held.name })
+  removeThreadDir(process.pid)
+  await broker.leave()
+}
+
 /** One bind at a time, so parallel first calls register once. A failed bind never costs the tool call. */
 export function codexThreadBinder(deps: ThreadBinderDeps): ThreadBinder {
   let last: Promise<void> = Promise.resolve()
-  return threadId => {
-    if (typeof threadId !== 'string' || !UUID.test(threadId)) return Promise.resolve()
-    last = last.then(() => bind(deps, threadId.toLowerCase())).catch(() => undefined)
-    return last
+  return async (threadId, sessionId) => {
+    const caller = callerOf(threadId, sessionId)
+    if (!isUuid(threadId)) return caller
+    const settle = caller === 'subagent' ? () => leaveBus(deps) : () => bind(deps, threadId.toLowerCase())
+    last = last.then(settle).catch(() => undefined)
+    await last
+    return caller
   }
 }

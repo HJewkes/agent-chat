@@ -355,6 +355,21 @@ export class BrokerClient {
     this.identity = identity
   }
 
+  /**
+   * CC-1773: give up the registration and stay connected without one. The broker has no frame for
+   * that, and detaches a session only when its connection closes, so this connects anew.
+   */
+  async leave(): Promise<void> {
+    this.identity = null
+    const { socket } = this
+    if (socket === null) return
+    const closed = new Promise(resolve => socket.once('close', resolve))
+    socket.destroy()
+    await closed
+    // `onDrop` ran first on that close and is reconnecting; this joins it.
+    await this.connect()
+  }
+
   /** CC-1719: the held registration sent again on demand; undefined when this client never registered. */
   async replayRegistration(): Promise<Extract<ServerMessage, { t: 'register_result' }> | undefined> {
     if (this.identity === null) return undefined
