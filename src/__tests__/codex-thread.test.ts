@@ -135,6 +135,7 @@ describe('the spools a Codex hook may announce', () => {
 function harness(held: Identity | undefined, reclaim?: string, hostPid?: number) {
   const sent: ClientMessage[] = []
   const names: string[] = []
+  const left: (string | undefined)[] = []
   let current = held
   const deps: ThreadBinderDeps = {
     broker: {
@@ -150,12 +151,16 @@ function harness(held: Identity | undefined, reclaim?: string, hostPid?: number)
       },
       heldRegistration: () => current,
       holdRegistration: identity => void (current = identity),
+      leave: async () => {
+        left.push(current?.name)
+        current = undefined
+      },
     },
     hostPid,
     readopt: async () => reclaim,
     onRegistered: name => void names.push(name),
   }
-  return { bind: codexThreadBinder(deps), sent, names, held: () => current }
+  return { bind: codexThreadBinder(deps), sent, names, left, held: () => current }
 }
 
 describe('binding a session to its thread', () => {
@@ -212,6 +217,53 @@ describe('binding a session to its thread', () => {
   })
 })
 
+describe('a tool call from a sub-agent thread', () => {
+  it('gives up the derived registration once, and binds nothing', async () => {
+    // Catches: registering the child under its own thread id, and leaving again on every call.
+    const { bind, sent, left } = harness(derived)
+
+    const callers = await Promise.all([bind(THREAD_B, THREAD_A), bind(THREAD_B, THREAD_A)])
+
+    expect(callers).toEqual(['subagent', 'subagent'])
+    expect(left).toEqual(['demo'])
+    expect(sent).toEqual([])
+  })
+
+  it('removes the spool, so a hook never takes the child for the only thread there is', async () => {
+    // Catches: a parent whose hook goes by the child's spool.
+    adoptCodexThread(HOST_PID, new EventEmitter())
+    const { bind } = harness(derived, undefined, HOST_PID)
+
+    await bind(THREAD_B, THREAD_A)
+
+    expect(fs.existsSync(codexThreadDir(process.pid))).toBe(false)
+  })
+
+  it('leaves the main thread registered when one server carries both', async () => {
+    // Catches: a child's call that takes its parent off the bus or moves the binding.
+    const { bind, left, held } = harness(derived)
+    await bind(THREAD_A, THREAD_A)
+
+    expect(await bind(THREAD_B, THREAD_A)).toBe('subagent')
+
+    expect(left).toEqual([])
+    expect(held()?.sessionId).toBe(`codex:${THREAD_A}`)
+  })
+
+  it('is a main thread when the session id is missing, malformed or its own', async () => {
+    // Catches: hiding a main thread of a Codex that sends no such signal.
+    for (const session of [undefined, '', 'session-1', 7, THREAD_A.toUpperCase()]) {
+      setCodexThread(undefined)
+      const { bind, left, held } = harness(derived)
+
+      expect(await bind(THREAD_A, session)).toBe('main')
+
+      expect(left).toEqual([])
+      expect(held()?.sessionId).toBe(`codex:${THREAD_A}`)
+    }
+  })
+})
+
 describe('a tool call that names its thread', () => {
   it('waits for the binding, and still runs when the broker refuses it', async () => {
     // Catches: running the tool first, and a failed binding that costs the call.
@@ -224,6 +276,7 @@ describe('a tool call that names its thread', () => {
         },
         heldRegistration: () => derived,
         holdRegistration: () => undefined,
+        leave: async () => undefined,
       },
       hostPid: undefined,
       readopt: async () => undefined,

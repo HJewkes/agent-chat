@@ -1,5 +1,7 @@
 import type { BrokerClient } from '../client/broker-client.js'
-import { invokeTool, toolDefinition, type ToolContext } from './command.js'
+import type { CodexCaller } from './codex-thread.js'
+import { subagentRefusal } from './codex-subagent.js'
+import { invokeTool, text, toolDefinition, type ToolContext } from './command.js'
 import { chatRegister } from './commands/chat-register.js'
 import { chatStatus } from './commands/chat-status.js'
 import { chatList } from './commands/chat-list.js'
@@ -134,14 +136,21 @@ export class ToolHandler {
     }
   }
 
-  async handle(name: string, args: Record<string, unknown>) {
+  /** CC-1773: a sub-agent holds no name, so nothing it reads is marked as its own. */
+  private contextFor(caller: CodexCaller): ToolContext {
+    return caller === 'main' ? this.context() : { ...this.context(), registeredName: null }
+  }
+
+  async handle(name: string, args: Record<string, unknown>, caller: CodexCaller = 'main') {
     const tool = TOOL_COMMANDS.get(name)
     if (tool === undefined) throw new Error(`unknown tool: ${name}`)
+    const refusal = caller === 'subagent' ? subagentRefusal(name) : undefined
+    if (refusal !== undefined) return text(refusal)
     // Optional: tool tests hand in a partial broker, and a missing reader means no refusal was heard.
     const skew = this.broker.protocolSkew?.()
-    if (skew === undefined) return invokeTool(tool, args, this.context())
+    if (skew === undefined) return invokeTool(tool, args, this.contextFor(caller))
     try {
-      return withSkew(await invokeTool(tool, args, this.context()), skew)
+      return withSkew(await invokeTool(tool, args, this.contextFor(caller)), skew)
     } catch (err) {
       throw new Error(`${(err as Error).message}\n\n${skewNotice(skew)}`, { cause: err })
     }
