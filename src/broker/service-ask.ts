@@ -2,6 +2,7 @@ import { HUMAN, RESERVED_NAMES, type ClientMessage } from '../protocol.js'
 import { shapeMeta } from '../inbox/item-shape.js'
 import type { BrokerCore } from './core.js'
 import { logEvent } from './log.js'
+import { isOwnerRelay } from './owner-relay.js'
 
 /**
  * Open questions one service label may hold. A service connection is
@@ -91,14 +92,15 @@ export function fileServiceAsk(core: BrokerCore, msg: ServiceAsk, held: Set<stri
   if (reason) return { ok: false, reason }
   const alarm = isAlarm(msg.as)
   if (alarm) closeAlarm(core, msg.as, 'superseded')
-  const kind = alarm ? 'notice' : 'question'
+  const news = alarm || isOwnerRelay(msg.text)
+  const kind = news ? 'notice' : 'question'
   const { msgId } = core.append({
     kind,
     actor: msg.as,
     target: HUMAN,
     body: msg.text,
-    // An alarm is news: an item kind such as `decision` would make readers count it as waiting on the owner.
-    meta: { ...shapeMeta(alarm ? { ...msg, kind: undefined } : msg), source: SERVICE_SOURCE },
+    // News keeps no item kind: one such as `decision` would make readers count it as waiting on the owner.
+    meta: { ...shapeMeta(news ? { ...msg, kind: undefined } : msg), source: SERVICE_SOURCE },
   })
   logEvent('route', {
     kind,

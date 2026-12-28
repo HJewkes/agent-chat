@@ -119,7 +119,10 @@ export const askVerb = defineVerb({
       reversible: { long: '--reversible <text>', description: 'one line on how to undo the answer' },
       onNoAnswer: { long: '--on-no-answer <text>', description: 'what happens if nobody answers' },
       json: { long: '--json', description: 'print {"msgId": ...} instead of the bare id' },
-      clear: { long: '--clear', description: 'close the open notice of an `-alarm` label; takes no question' },
+      clear: {
+        long: '--clear',
+        description: 'close the open notice of an `-alarm` label; takes no question',
+      },
     },
   },
   async run({ as, text: words, textStdin, json, option, optionDescription, ...shape }, ctx) {
