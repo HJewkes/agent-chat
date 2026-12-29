@@ -18,6 +18,7 @@ import { resolveLedgerShadow } from '../../config.js'
 import { home } from '../../paths.js'
 import { ledgerDbOver } from './db-shim.js'
 import { logSkippedExecution } from './recoverable.js'
+import { ensureVerifyIndex } from './verify-index.js'
 
 const DAY_MS = 24 * 60 * 60 * 1000
 const LEASE_MS = 30 * DAY_MS
@@ -185,6 +186,7 @@ export class ShadowLedger {
 export function openShadowLedger(db: DatabaseSync, options: ShadowLedgerOptions): ShadowLedger {
   const ledgerDb = ledgerDbOver(db)
   ledgerDb.exec(executionLedgerDdl())
+  ensureVerifyIndex(ledgerDb)
   const clock = options.now ?? Date.now
   // The package types `db` as better-sqlite3's Database; the shim serves only the calls it makes.
   const ledger = new SqliteExecutionLedger(ledgerDb as never, {

@@ -9,6 +9,7 @@ import { AgentLog } from '../identity.js'
 import { heldByRuntimeState } from '../isolation/sweep.js'
 import { ledgerDbOver } from './db-shim.js'
 import { recoverableReader } from './recoverable.js'
+import { AGENT_ID_SQL } from './verify-index.js'
 import {
   BACKFILL_KEY_PREFIX,
   classify,
@@ -66,7 +67,7 @@ export function readLedger(db: DatabaseSync): LedgerReading | undefined {
   if (!hasLedger(db)) return undefined
   const terminal = db
     .prepare(
-      `SELECT json_extract(record, '$.agent.agentId') AS agent, phase FROM agent_execution
+      `SELECT ${AGENT_ID_SQL} AS agent, phase FROM agent_execution
        WHERE phase IN ${TERMINAL_PHASES} AND agent IS NOT NULL ORDER BY updated_at`,
     )
     .all() as { agent: string; phase: string }[]
