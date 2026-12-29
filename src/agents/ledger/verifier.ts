@@ -4,11 +4,11 @@ import { promisify } from 'node:util'
 import type { ExecutionRecord } from '@titan-design/agent-protocol'
 import type { LifecycleHealth, LifecycleReport } from '../../api-contract.js'
 import { logEvent } from '../../broker/log.js'
-import type { EventStore } from '../../broker/event-store.js'
-import { AgentLog } from '../identity.js'
+import type { AgentLog } from '../identity.js'
 import { heldByRuntimeState } from '../isolation/sweep.js'
 import { ledgerDbOver } from './db-shim.js'
 import { recoverableReader } from './recoverable.js'
+import { AGENT_ID_SQL } from './verify-index.js'
 import {
   BACKFILL_KEY_PREFIX,
   classify,
@@ -66,7 +66,7 @@ export function readLedger(db: DatabaseSync): LedgerReading | undefined {
   if (!hasLedger(db)) return undefined
   const terminal = db
     .prepare(
-      `SELECT json_extract(record, '$.agent.agentId') AS agent, phase FROM agent_execution
+      `SELECT ${AGENT_ID_SQL} AS agent, phase FROM agent_execution
        WHERE phase IN ${TERMINAL_PHASES} AND agent IS NOT NULL ORDER BY updated_at`,
     )
     .all() as { agent: string; phase: string }[]
@@ -81,26 +81,16 @@ export function readLedger(db: DatabaseSync): LedgerReading | undefined {
 }
 
 /** The identity fold, plus the attach and handoff facts it folds away. */
-export function readFold(events: EventStore): FoldEntry[] {
-  const lastAttach = new Map<string, number>()
-  const handedOff = new Set<string>()
-  for (const row of events.agentEvents()) {
-    if (row.ref === null) continue
-    if (row.kind === 'agent_attached') lastAttach.set(row.ref, row.ts)
-    if (row.kind === 'agent_handoff') handedOff.add(row.ref)
-  }
-  return new AgentLog(events).roster({ includeRetired: true }).map(agent => {
-    const lastAttachedAt = lastAttach.get(agent.agentId)
-    return {
-      agentId: agent.agentId,
-      name: agent.name,
-      state: agent.state,
-      spawnedAt: agent.spawnedAt,
-      ...(agent.teleportFrom === undefined ? {} : { teleportFrom: agent.teleportFrom }),
-      ...(lastAttachedAt === undefined ? {} : { lastAttachedAt }),
-      handedOff: handedOff.has(agent.agentId),
-    }
-  })
+export function readFold(agents: AgentLog): FoldEntry[] {
+  return agents.histories().map(({ agent, lastAttachedAt, handedOff }) => ({
+    agentId: agent.agentId,
+    name: agent.name,
+    state: agent.state,
+    spawnedAt: agent.spawnedAt,
+    ...(agent.teleportFrom === undefined ? {} : { teleportFrom: agent.teleportFrom }),
+    ...(lastAttachedAt === undefined ? {} : { lastAttachedAt }),
+    handedOff,
+  }))
 }
 
 export async function readRuntimeRefs(): Promise<RuntimeRef[]> {
@@ -128,7 +118,8 @@ export async function listGit(refs: readonly RuntimeRef[], list: WorktreeLister)
 
 export interface VerifySources {
   db: DatabaseSync
-  events: EventStore
+  /** The broker's own, so its fold is reused rather than rebuilt each run. */
+  agents: AgentLog
   /** The supervisor's memory; omitted by `--offline`. */
   broker?: { liveIds(): string[]; slotIds(): string[]; bootAt: number }
   list?: WorktreeLister
@@ -139,7 +130,7 @@ export async function gather(sources: VerifySources): Promise<{ input: VerifyInp
   const runtimeRefs = await readRuntimeRefs()
   const ledger = readLedger(sources.db)
   const input: VerifyInput = {
-    fold: readFold(sources.events),
+    fold: readFold(sources.agents),
     ledgerActive: ledger?.active ?? [],
     ledgerTerminalByAgent: ledger?.terminalByAgent ?? new Map(),
     runtimeRefs,

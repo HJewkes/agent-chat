@@ -25,7 +25,7 @@ let events: EventLog
 beforeEach(() => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-chat-recoverable-'))
   process.env.AGENT_CHAT_HOME = dir
-  events = new EventLog(path.join(dir, 'events.db'))
+  events = new EventLog(path.join(dir, 'events.db'), { durable: false })
   ledgerDbOver(events.ledgerHandle()).exec(executionLedgerDdl())
 })
 
@@ -122,6 +122,35 @@ describe('listing live executions', () => {
     expect(recoverable).toHaveLength(1)
     expect(planOf(recoverable[0] ?? '').join('\n')).not.toMatch(/SCAN "?agent_execution"?(\s|$)/)
     expect(reading?.active.map(row => row.executionId)).toEqual(['live-1'])
+  })
+
+  it('the verifier reads finished executions from an index, never their records', () => {
+    for (let i = 0; i < 50; i++)
+      seedRow(`done-${i}`, 'succeeded', new Date(T0 + i).toISOString(), `impl-${i}`)
+    seedRow('retry-1', 'failed', new Date(T0 + 99).toISOString(), 'impl-1')
+    seedRow('live-1', 'running', new Date(T0 - 1).toISOString(), 'impl-live')
+    const unindexed = readLedger(events.ledgerHandle())
+    openShadowLedger(events.ledgerHandle(), { supervisorId: 'test', now: () => T0 })
+    const reads = recordSnapshotReads()
+
+    const reading = readLedger(events.ledgerHandle())
+
+    const finished = reads.filter(sql => !/ORDER BY prepared_at|sqlite_master/i.test(sql))
+    expect(finished).toHaveLength(2)
+    for (const sql of finished)
+      expect(planOf(sql).join('\n')).toMatch(/COVERING INDEX agent_execution_verify/)
+    expect(reading).toEqual(unindexed)
+    expect(reading?.terminalByAgent.get('impl-1')).toBe('failed')
+  })
+
+  it('opens the ledger even when an unreadable record stops the index being built', async () => {
+    seedRow('done-1', 'succeeded', new Date(T0).toISOString(), 'impl-1')
+    events.ledgerHandle().prepare(`UPDATE agent_execution SET record = 'not json'`).run()
+
+    const shadow = openShadowLedger(events.ledgerHandle(), { supervisorId: 'test', now: () => T0 })
+    await shadow.apply(prepare(shadow, 'live-1', 'impl-2'))
+
+    expect(reader().get('live-1')?.phase).toBe('prepared')
   })
 
   it('lists only live phases, oldest first, under a limit', () => {

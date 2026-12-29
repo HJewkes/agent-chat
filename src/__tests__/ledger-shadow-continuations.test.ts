@@ -242,7 +242,7 @@ async function divergences(h: RestartHarness) {
   const db = new DatabaseSync(path.join(h.home, 'events.db'), { readOnly: true })
   readers.push(db)
   const broker = { liveIds: () => h.supervisor.liveIds(), slotIds: () => h.supervisor.slotIds(), bootAt: 0 }
-  const { input } = await gather({ db, events: h.core.events, broker, list: () => Promise.resolve(null) })
+  const { input } = await gather({ db, agents: h.core.agents, broker, list: () => Promise.resolve(null) })
   return classify(input).map(item => ({ class: item.class, id: item.id, unclassified: item.unclassified }))
 }
 
