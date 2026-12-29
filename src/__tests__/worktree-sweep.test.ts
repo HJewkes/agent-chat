@@ -3,9 +3,10 @@ import os from 'node:os'
 import path from 'node:path'
 import { execFileSync } from 'node:child_process'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { reclaim, sweepWorktrees, type GitLister } from '../agents/isolation/sweep.js'
+import { heldByRuntimeState, reclaim, sweepWorktrees, type GitLister } from '../agents/isolation/sweep.js'
 import { RECLAIM_GRACE_MS, worktreeStrategy } from '../agents/isolation/worktree.js'
 import { writeRuntimeState, readRuntimeState } from '../agents/launch-files.js'
+import { agentsDir } from '../paths.js'
 import type { AgentIdentity } from '../protocol.js'
 
 /**
@@ -380,5 +381,26 @@ describe('reclaiming', () => {
 
     expect((await reclaim(entry as never, { force: true })).ok).toBe(true)
     expect(fs.existsSync(worktree)).toBe(false)
+  })
+})
+
+describe('heldByRuntimeState', () => {
+  it('lets other work run while it scans a home of thousands of finished agents (CC-1782)', async () => {
+    const repo = '/repo'
+    for (let i = 0; i < 3_000; i++) fs.mkdirSync(path.join(agentsDir(), `gone-${i}`), { recursive: true })
+    for (const id of ['h1', 'h2'])
+      writeRuntimeState(id, {
+        handle: { surface: 'headless' },
+        allocation: { cwd: repo, ref: { branch: `agent-chat/${id}`, worktree: `/wt/${id}`, gitRoot: repo } },
+        isolation: 'worktree',
+      })
+    let turns = 0
+    const timer = setInterval(() => turns++, 0)
+
+    const held = await heldByRuntimeState()
+    clearInterval(timer)
+
+    expect([...held.keys()].sort()).toEqual(['agent-chat/h1', 'agent-chat/h2'])
+    expect(turns).toBeGreaterThan(0)
   })
 })

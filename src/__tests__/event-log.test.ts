@@ -410,7 +410,7 @@ describe('agent rows read in id order without a temp sort (TP-801 S1, CC-1313)',
     expect(planOf(log, last, 'a3', '0', 'human', 'human').join('\n')).toContain(
       'events_actor (actor=? AND kind=?)',
     )
-    expect(planOf(log, report, 'a3', '0', 'human').join('\n')).toContain('events_actor (actor=? AND kind=?)')
+    expect(planOf(log, report, 'a3', '0', 'human').join('\n')).toContain('events_sent (actor=? AND ts>?)')
   })
 })
 

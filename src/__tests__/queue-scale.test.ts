@@ -57,6 +57,28 @@ describe('human queue at scale', () => {
     expect(items).toHaveLength(OPEN)
   })
 
+  it('never reads the rows of closed items, whose bodies a cold disk serves one page at a time (CC-1782)', () => {
+    const log = new EventLog(path.join(dir, 'events.db'))
+    const db = log.ledgerHandle()
+    const statements: string[] = []
+    const prepare = db.prepare.bind(db)
+    db.prepare = sql => (statements.push(sql), prepare(sql))
+
+    log.humanQueue()
+    log.agedOutCandidates(0)
+    log.staleAskerCandidates()
+    log.lastStatusReport('a', ['b'], 0)
+
+    const plans = statements.map(sql => {
+      const params = Array.from({ length: sql.split('?').length - 1 }, () => 0)
+      const steps = prepare(`EXPLAIN QUERY PLAN ${sql}`).all(...params) as { detail: string }[]
+      return steps.map(step => step.detail).join('\n')
+    })
+    expect(plans.slice(0, 3).every(plan => plan.includes('USING INDEX events_human'))).toBe(true)
+    expect(plans.slice(0, 3).every(plan => plan.includes('COVERING INDEX events_closes'))).toBe(true)
+    expect(plans[3]).toContain('events_sent (actor=? AND ts>?)')
+  })
+
   it('finds human rows through the target index, so the read stays cheap however many closed rows pile up', () => {
     const log = new EventLog(path.join(dir, 'events.db'))
 

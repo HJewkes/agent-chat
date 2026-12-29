@@ -185,7 +185,8 @@ describe('restart-window pre-checks', () => {
     expect(r.code).toBe(1)
     expect(r.err).toContain('this is an agent session (AGENT_CHAT_NAME is set (tp-operator))')
     expect(r.err).toContain("run it from the owner's terminal")
-    expect(r.err).toContain('systemd-run --user')
+    // CC-1782: the default KillMode ends the detached broker when the unit's script exits.
+    expect(r.err).toMatch(/systemd-run --user [^;]*-p KillMode=process /)
     expect(r.calls).not.toContain('service restart')
   })
 

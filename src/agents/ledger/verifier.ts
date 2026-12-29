@@ -103,8 +103,8 @@ export function readFold(events: EventStore): FoldEntry[] {
   })
 }
 
-export function readRuntimeRefs(): RuntimeRef[] {
-  return [...heldByRuntimeState()].map(([branch, { agentId, allocation }]) => ({
+export async function readRuntimeRefs(): Promise<RuntimeRef[]> {
+  return [...(await heldByRuntimeState())].map(([branch, { agentId, allocation }]) => ({
     agentId,
     branch,
     gitRoot: allocation.ref?.gitRoot as string,
@@ -135,8 +135,9 @@ export interface VerifySources {
 }
 
 export async function gather(sources: VerifySources): Promise<{ input: VerifyInput; shadow: 'on' | 'off' }> {
+  // First, since it yields: the ledger and the fold must be read in one tick.
+  const runtimeRefs = await readRuntimeRefs()
   const ledger = readLedger(sources.db)
-  const runtimeRefs = readRuntimeRefs()
   const input: VerifyInput = {
     fold: readFold(sources.events),
     ledgerActive: ledger?.active ?? [],

@@ -103,7 +103,16 @@ CREATE INDEX IF NOT EXISTS events_ref ON events(ref);
 CREATE INDEX IF NOT EXISTS events_kind ON events(kind, id);
 CREATE INDEX IF NOT EXISTS events_actor ON events(actor, kind, id);
 CREATE INDEX IF NOT EXISTS events_spawn_session ON events(${SPAWN_SESSION}) WHERE kind = 'agent_spawned';
+CREATE INDEX IF NOT EXISTS events_human ON events(id, kind, msg_id) WHERE target = 'human';
+CREATE INDEX IF NOT EXISTS events_closes ON events(kind, ref, msg_id) WHERE kind IN ('answer','resolution');
+CREATE INDEX IF NOT EXISTS events_sent ON events(actor, ts, target) WHERE kind = 'message';
 `
+
+/**
+ * CC-1782: rows addressed to the human, closed ones dropped from the index alone. The planner prefers
+ * `events_target`, which reads the table row of every closed item: 20,000 reads a call, seconds on a cold disk.
+ */
+const HUMAN_ROWS = `events INDEXED BY events_human`
 
 /** Kinds that a recipient should see in their inbox. */
 const INBOX_KINDS = ["'message'", "'broadcast'", "'answer'", "'decided'"].join(',')
@@ -549,10 +558,11 @@ export class EventLog implements EventStore {
     }))
   }
 
+  /** Pinned to the id-ordered index, so it stops at the newest row; `events_sent` would sort every one since. */
   lastMessageFrom(from: string, opts: { to?: string; since: number }): QueueItem | undefined {
     const row = this.db
       .prepare(
-        `SELECT * FROM events
+        `SELECT * FROM events INDEXED BY events_actor
          WHERE actor = ? AND kind = 'message' AND ts >= ? AND (? IS NULL OR target = ?)
          ORDER BY id DESC LIMIT 1`,
       )
@@ -721,7 +731,7 @@ export class EventLog implements EventStore {
     const now = Date.now()
     const rows = this.db
       .prepare(
-        `SELECT * FROM events
+        `SELECT * FROM ${HUMAN_ROWS}
          WHERE target = 'human' AND kind IN (${QUEUE_KINDS})
            AND msg_id NOT IN (${CLOSED})
            AND msg_id NOT IN (${DECIDED})
@@ -743,7 +753,7 @@ export class EventLog implements EventStore {
   agedOutCandidates(cutoff: number): string[] {
     const rows = this.db
       .prepare(
-        `SELECT msg_id FROM events
+        `SELECT msg_id FROM ${HUMAN_ROWS}
          WHERE target = 'human' AND kind IN ('message', 'notice') AND ts <= ?
            AND json_extract(meta, '$.kind') IS NULL
            AND msg_id IS NOT NULL AND msg_id NOT IN (${CLOSED})
@@ -756,7 +766,7 @@ export class EventLog implements EventStore {
   staleAskerCandidates(): QueueItem[] {
     const rows = this.db
       .prepare(
-        `SELECT * FROM events
+        `SELECT * FROM ${HUMAN_ROWS}
          WHERE target = 'human' AND kind = 'question' AND json_extract(meta, '$.source') IS NOT 'service'
            AND msg_id NOT IN (${CLOSED}) AND msg_id NOT IN (${DECIDED})
            AND msg_id NOT IN (SELECT COALESCE(json_extract(meta, '$.item'), '') FROM events WHERE kind = 'reopened')
