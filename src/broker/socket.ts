@@ -618,7 +618,7 @@ export class SocketServer {
       bootAt: this.core.startedAt,
     }
     return new LifecycleVerifier({
-      gather: () => gather({ db, events: this.core.events, broker }),
+      gather: () => gather({ db, agents: this.core.agents, broker }),
       shadowErrors: () => loggedCount('ledger_shadow_error'),
       ...(ledger === undefined ? {} : { renew: () => ledger.renewIfDue() }),
     })

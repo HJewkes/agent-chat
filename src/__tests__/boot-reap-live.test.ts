@@ -121,7 +121,7 @@ async function ledgerOnlyDetached(agentId: string, bootAt: number): Promise<bool
   const db = new DatabaseSync(path.join(h.home, 'events.db'), { readOnly: true })
   try {
     const broker = { liveIds: () => h.supervisor.liveIds(), slotIds: () => h.supervisor.slotIds(), bootAt }
-    const { input } = await gather({ db, events: h.core.events, broker, list: () => Promise.resolve(null) })
+    const { input } = await gather({ db, agents: h.core.agents, broker, list: () => Promise.resolve(null) })
     const executions = new Set(
       input.ledgerActive.filter(row => row.agentId === agentId).map(r => r.executionId),
     )

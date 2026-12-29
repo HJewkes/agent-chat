@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { Command } from 'commander'
 import { TOKEN_HEADER, type ErrorResponse, type LifecycleReport } from '../api-contract.js'
+import { AgentLog } from '../agents/identity.js'
 import { gather, reportFrom } from '../agents/ledger/verifier.js'
 import { EventLog } from '../broker/event-log.js'
 import { readMeta } from '../broker/lifecycle.js'
@@ -55,7 +56,7 @@ async function offlineReport(): Promise<LifecycleReport | string> {
   if (!fs.existsSync(file)) return `no event log at ${file}`
   const log = new EventLog(file)
   try {
-    const { input, shadow } = await gather({ db: log.ledgerHandle(), events: log })
+    const { input, shadow } = await gather({ db: log.ledgerHandle(), agents: new AgentLog(log) })
     return reportFrom(input, shadow, null, Date.now())
   } finally {
     log.close()

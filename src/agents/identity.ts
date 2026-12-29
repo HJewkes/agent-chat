@@ -399,18 +399,6 @@ export function pairPresence(agent: AgentIdentity, presence: PresenceInput): Ros
 export const launchedByBroker = (agent: AgentIdentity): boolean =>
   agent.origin === 'spawned' || agent.teleportFrom !== undefined
 
-/** Every identity the rows establish, frozen because a reused fold hands the same ones to every caller. */
-function foldAll(rows: readonly AgentEventRow[]): readonly AgentIdentity[] {
-  const agents: AgentIdentity[] = []
-  for (const group of groupByAgent(rows).values()) {
-    const agent = foldAgent(group)
-    if (agent) agents.push(deepFreeze(agent))
-  }
-  // Newest first: a roster is read top-down and the agent just spawned is the
-  // one being looked for.
-  return agents.sort((a, b) => b.spawnedAt - a.spawnedAt)
-}
-
 /** `exit` and `base` are an identity's only nested objects. */
 function deepFreeze(agent: AgentIdentity): AgentIdentity {
   if (agent.exit) Object.freeze(agent.exit)
@@ -418,27 +406,115 @@ function deepFreeze(agent: AgentIdentity): AgentIdentity {
   return Object.freeze(agent)
 }
 
+/** An identity, plus the attach and handoff facts its fold drops. */
+export interface AgentHistory {
+  agent: AgentIdentity
+  lastAttachedAt?: number
+  handedOff: boolean
+}
+
+function historyOf(rows: readonly AgentEventRow[]): AgentHistory | undefined {
+  const agent = foldAgent(rows)
+  if (agent === undefined) return undefined
+  const lastAttachedAt = rows.findLast(row => row.kind === 'agent_attached')?.ts
+  return {
+    agent: deepFreeze(agent),
+    ...(lastAttachedAt === undefined ? {} : { lastAttachedAt }),
+    handedOff: rows.some(row => row.kind === 'agent_handoff'),
+  }
+}
+
+/** One agent's rows. `order` is when its first row landed, which settles a tie on `spawnedAt`. */
+interface AgentGroup {
+  order: number
+  rows: AgentEventRow[]
+  history: AgentHistory | undefined
+}
+
+type EstablishedGroup = AgentGroup & { history: AgentHistory }
+
+const isEstablished = (group: AgentGroup): group is EstablishedGroup => group.history !== undefined
+
+/** Newest first: a roster is read top-down and the agent just spawned is the one being looked for. */
+const newestFirst = (a: EstablishedGroup, b: EstablishedGroup): number =>
+  b.history.agent.spawnedAt - a.history.agent.spawnedAt || a.order - b.order
+
+/**
+ * CC-1782: every identity the rows establish, extended in place. One appended row used to refold
+ * the whole log, about 0.3 s of the broker's event loop; it now refolds the one agent it names.
+ * Identities are frozen because a reused fold hands the same ones to every caller.
+ */
+class RosterFold {
+  private readonly groups = new Map<string, AgentGroup>()
+  private readonly established: EstablishedGroup[] = []
+  agents: readonly AgentIdentity[] = []
+
+  /** `rows` must follow every row already folded. */
+  extend(rows: readonly AgentEventRow[]): void {
+    const known = this.established.length
+    for (const group of this.add(rows)) {
+      const isNew = !isEstablished(group)
+      group.history = historyOf(group.rows)
+      if (isNew && isEstablished(group)) this.established.push(group)
+    }
+    if (this.established.length > known) this.established.sort(newestFirst)
+    this.agents = this.established.map(group => group.history.agent)
+  }
+
+  histories(): AgentHistory[] {
+    return this.established.map(group => group.history)
+  }
+
+  /** The groups that gained a row. */
+  private add(rows: readonly AgentEventRow[]): Set<AgentGroup> {
+    const touched = new Set<AgentGroup>()
+    for (const row of rows) {
+      const id = agentIdOf(row)
+      if (id === null) continue
+      const group = this.groups.get(id) ?? { order: this.groups.size, rows: [], history: undefined }
+      this.groups.set(id, group)
+      group.rows.push(row)
+      touched.add(group)
+    }
+    return touched
+  }
+}
+
 /**
  * Query surface over the identity rows. Every call re-reads the rows, so it can
  * never drift from the log the way a cached aggregate would.
  *
  * CC-1463: the fold is reused while the read returns the same rows. The log only
- * appends, so the same count ending in the same row object is the same list; a
- * store that builds fresh rows per read (a fake, a tail read inside a transaction)
- * just refolds.
+ * appends and hands back the same row objects, so a read still holding the last
+ * folded row at its old place only adds to what was folded. A store that builds
+ * fresh rows per read (a fake, a tail read inside a transaction) just refolds.
  */
 export class AgentLog {
-  private folded:
-    { count: number; last: AgentEventRow | undefined; agents: readonly AgentIdentity[] } | undefined
+  private folded: { count: number; last: AgentEventRow | undefined; fold: RosterFold } | undefined
 
   constructor(private readonly events: EventStore) {}
 
-  private all(): AgentIdentity[] {
+  private current(): RosterFold {
     const rows = this.events.agentEvents()
     const last = rows.at(-1)
-    if (this.folded?.count !== rows.length || this.folded.last !== last)
-      this.folded = { count: rows.length, last, agents: foldAll(rows) }
-    return this.folded.agents.slice()
+    const held = this.folded
+    if (held?.count === rows.length && held.last === last) return held.fold
+    // Dropped first, so a read that throws midway cannot leave a half-extended fold in use.
+    this.folded = undefined
+    const reused = held !== undefined && rows[held.count - 1] === held.last ? held : undefined
+    const fold = reused?.fold ?? new RosterFold()
+    fold.extend(reused ? rows.slice(reused.count) : rows)
+    this.folded = { count: rows.length, last, fold }
+    return fold
+  }
+
+  private all(): AgentIdentity[] {
+    return this.current().agents.slice()
+  }
+
+  /** Every identity in roster order, retired ones included, with the facts its fold drops. */
+  histories(): AgentHistory[] {
+    return this.current().histories()
   }
 
   roster(opts: { includeRetired?: boolean } = {}): AgentIdentity[] {

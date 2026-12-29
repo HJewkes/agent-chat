@@ -4,6 +4,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import type { ExecutionTransition } from '@titan-design/agent-protocol'
 import { EventLog } from '../broker/event-log.js'
+import { AgentLog } from '../agents/identity.js'
 import { openShadowLedger } from '../agents/ledger/shadow-ledger.js'
 import { classify, type FoldEntry, type VerifyInput } from '../agents/ledger/verify.js'
 import { gather } from '../agents/ledger/verifier.js'
@@ -256,7 +257,7 @@ describe('gather', () => {
 
     const { input, shadow: state } = await gather({
       db: events.ledgerHandle(),
-      events,
+      agents: new AgentLog(events),
       list: async () => null,
     })
     events.close()
@@ -271,7 +272,7 @@ describe('gather', () => {
     process.env.AGENT_CHAT_HOME = dir
     const events = new EventLog(path.join(dir, 'events.db'))
 
-    const { input, shadow } = await gather({ db: events.ledgerHandle(), events })
+    const { input, shadow } = await gather({ db: events.ledgerHandle(), agents: new AgentLog(events) })
     events.close()
 
     expect(shadow).toBe('off')
