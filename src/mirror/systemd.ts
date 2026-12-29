@@ -9,7 +9,8 @@ export type Systemctl = (args: string[]) => LaunchctlResult
 
 export const systemSystemctl: Systemctl = args => {
   const result = spawnSync('systemctl', args, { encoding: 'utf8' })
-  return { code: result.status ?? 1, stdout: result.stdout ?? '', stderr: result.stderr ?? '' }
+  const stderr = result.stderr ?? result.error?.message ?? ''
+  return { code: result.status ?? 1, stdout: result.stdout ?? '', stderr }
 }
 
 export interface UnitControl {
@@ -72,38 +73,65 @@ export function installUnits(
   return { ok: run(control, ['restart', primary], lines).code === 0, lines }
 }
 
-/** Stops and disables the primary unit, removes the unit files, and reloads the manager. */
+const RUNNING_STATES = new Set(['active', 'activating', 'deactivating', 'reloading', 'refreshing'])
+
+/** systemctl fails on a unit it does not know, so a failed call is asked about before it counts. */
+function isAbsent(control: UnitControl, unit: string): boolean {
+  const shown = showUnit(control, unit)
+  if (!shown.ok || shown.props.LoadState !== 'not-found') return false
+  return !RUNNING_STATES.has(shown.props.ActiveState ?? '')
+}
+
+/** True when `verb` succeeded on `unit`, or had nothing to act on because the unit is not installed. */
+function takeDown(control: UnitControl, verb: string[], unit: string, lines: string[]): boolean {
+  if (run(control, [...verb, unit], lines).code === 0) return true
+  if (!isAbsent(control, unit)) return false
+  lines.push(`  ${unit} is not installed`)
+  return true
+}
+
+/**
+ * Disables the primary unit, stops the service, removes the unit files and reloads the manager.
+ * Stopping a timer leaves the tick it started running, so the service gets its own stop. A failed
+ * call keeps the files, since systemctl needs them for the retry.
+ */
 export function uninstallUnits(control: UnitControl, units: RenderedUnits): { ok: boolean; lines: string[] } {
   const lines: string[] = []
-  run(control, ['disable', '--now', primaryUnit(units)], lines)
+  const disabled = takeDown(control, ['disable', '--now'], primaryUnit(units), lines)
+  const stopped = takeDown(control, ['stop'], `${units.name}.service`, lines)
+  if (!disabled || !stopped)
+    return { ok: false, lines: [...lines, 'unit files kept; fix the error and rerun'] }
   const present = unitFiles(control, units).filter(unit => fs.existsSync(unit.file))
   if (present.length === 0) lines.push('no unit files')
   for (const unit of present) {
     lines.push(`remove ${unit.file}`)
     if (!control.dryRun) fs.rmSync(unit.file, { force: true })
   }
-  run(control, ['daemon-reload'], lines)
-  return { ok: true, lines }
+  return { ok: run(control, ['daemon-reload'], lines).code === 0, lines }
 }
 
 const SHOWN = ['LoadState', 'ActiveState', 'SubState', 'NextElapseUSecRealtime'] as const
 
-function showUnit(control: UnitControl, unit: string): Record<string, string> {
+type ShownUnit = { ok: true; props: Record<string, string> } | { ok: false; error: string }
+
+function showUnit(control: UnitControl, unit: string): ShownUnit {
   const shown = control.systemctl(['--user', 'show', unit, `--property=${SHOWN.join(',')}`])
+  if (shown.code !== 0) return { ok: false, error: `exit ${shown.code}: ${shown.stderr.trim()}` }
   const props: Record<string, string> = {}
-  if (shown.code !== 0) return props
   for (const line of shown.stdout.split('\n')) {
     const eq = line.indexOf('=')
     if (eq > 0) props[line.slice(0, eq)] = line.slice(eq + 1)
   }
-  return props
+  return { ok: true, props }
 }
 
-/** One line per unit: `systemd <unit> active (waiting), next <time>`, or `not loaded`. */
+/** One line per unit: `systemd <unit> active (waiting), next <time>`, `not loaded`, or `show failed, <why>`. */
 export function unitStatus(control: UnitControl, units: RenderedUnits): string[] {
   return unitFiles(control, units).map(({ file }) => {
     const unit = path.basename(file)
-    const props = showUnit(control, unit)
+    const shown = showUnit(control, unit)
+    if (!shown.ok) return `systemd ${unit} show failed, ${shown.error}`
+    const { props } = shown
     if (props.LoadState === undefined || props.LoadState === 'not-found') return `systemd ${unit} not loaded`
     const next = props.NextElapseUSecRealtime ? `, next ${props.NextElapseUSecRealtime}` : ''
     return `systemd ${unit} ${props.ActiveState} (${props.SubState})${next}`

@@ -102,6 +102,8 @@ describe('heartbeatUnits', () => {
     if (typeof units === 'string') throw new Error(units)
     expect(units.name).toBe('agent-chat-heartbeat-seat-a')
     expect(units.timer).toContain('OnCalendar=*-*-* *:17:00\nOnCalendar=*-*-* *:47:00')
+    // Catches: a catch-up run at boot, which pings a seat before its own cron is back.
+    expect(units.timer).not.toContain('Persistent')
     expect(units.service).toContain(
       'ExecStart=/opt/node/bin/node /opt/agent-chat/dist/cli.js seats heartbeat-check --seat seat-a --root /srv/autonomy',
     )
