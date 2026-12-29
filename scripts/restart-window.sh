@@ -85,12 +85,13 @@ shim_on_path() {
     done
   done
 }
+# CC-1782: without KillMode=process systemd ends the new broker with the unit, and a session then starts its own.
 agent_session=""
 shim="$(shim_on_path)"
 [ -z "$shim" ] || agent_session="agent-chat shim $shim is on PATH"
 [ -z "${AGENT_CHAT_NAME:-}" ] || agent_session="AGENT_CHAT_NAME is set ($AGENT_CHAT_NAME)"
 [ -z "$agent_session" ] ||
-  blockers+=("this is an agent session ($agent_session), and the broker would inherit its shims; run it from the owner's terminal, or with a clean env: systemd-run --user --wait --pipe $(readlink -f "$0")")
+  blockers+=("this is an agent session ($agent_session), and the broker would inherit its shims; run it from the owner's terminal, or with a clean env: systemd-run --user --wait --pipe -p KillMode=process $(readlink -f "$0")")
 
 pids="$(running "$PUSH_RE")"
 [ -z "$pids" ] || blockers+=("a git push is running (pid $pids)")

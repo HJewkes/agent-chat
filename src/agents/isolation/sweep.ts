@@ -9,7 +9,7 @@ import {
 import { agentsDir } from '../../paths.js'
 import { stoppedAt } from '../identity.js'
 import { canonicalPath, isAtOrUnder, type PathResolver } from '../spawn-cwd.js'
-import { readRuntimeState, runtimeStatePath } from '../launch-files.js'
+import { readRuntimeStateAsync, runtimeStatePath, type RuntimeState } from '../launch-files.js'
 import { BRANCH_PREFIX, describeRefusal, inspectForRelease, worktreeStrategy } from './worktree.js'
 import type { Allocation } from './index.js'
 import type { AgentIdentity } from '../../protocol.js'
@@ -62,23 +62,33 @@ export interface SweptWorktree {
   detail: string
 }
 
-/** Agent ids that currently have runtime state on disk, newest first. */
-function agentIdsWithState(): string[] {
-  try {
-    return fs.readdirSync(agentsDir()).filter(id => fs.existsSync(runtimeStatePath(id)))
-  } catch {
-    return []
+/** Few, because libuv's file threads are shared with everything else the broker reads. */
+const STATE_READERS = 2
+
+/**
+ * Every agent's runtime state, in directory order. CC-1782: async, because the directory keeps one entry
+ * per agent ever spawned (23,682 on 2026-12-28) and a sync scan held the broker's event loop for 7 s.
+ */
+async function runtimeStates(): Promise<{ agentId: string; state: RuntimeState | undefined }[]> {
+  const ids = await fs.promises.readdir(agentsDir()).catch(() => [])
+  const found = ids.map(agentId => ({ agentId, state: undefined as RuntimeState | undefined }))
+  const queue = found.values()
+  const read = async (): Promise<void> => {
+    for (const entry of queue) entry.state = await readRuntimeStateAsync(entry.agentId)
   }
+  await Promise.all(Array.from({ length: STATE_READERS }, read))
+  return found
 }
 
 const isWorktreeAllocation = (alloc: Allocation): boolean =>
   alloc.ref?.branch !== undefined && alloc.ref.worktree !== undefined && alloc.ref.gitRoot !== undefined
 
+type HeldAllocations = Map<string, { agentId: string; allocation: Allocation }>
+
 /** What runtime state says is still held, keyed by branch so git can be joined to it. */
-export function heldByRuntimeState(): Map<string, { agentId: string; allocation: Allocation }> {
-  const held = new Map<string, { agentId: string; allocation: Allocation }>()
-  for (const agentId of agentIdsWithState()) {
-    const state = readRuntimeState(agentId)
+export async function heldByRuntimeState(): Promise<HeldAllocations> {
+  const held: HeldAllocations = new Map()
+  for (const { agentId, state } of await runtimeStates()) {
     if (state === undefined || state.isolation !== 'worktree') continue
     if (!isWorktreeAllocation(state.allocation)) continue
     held.set(state.allocation.ref?.branch as string, { agentId, allocation: state.allocation })
@@ -141,7 +151,7 @@ function ownerOf(
   }
 }
 
-function heldWorktrees(held: ReturnType<typeof heldByRuntimeState>): HeldWorktree[] {
+function heldWorktrees(held: HeldAllocations): HeldWorktree[] {
   return [...held].map(([branch, { allocation }]) => ({
     gitRoot: allocation.ref?.gitRoot as string,
     branch,
@@ -162,7 +172,7 @@ export async function sweepWorktrees(
 ): Promise<SweptWorktree[]> {
   // The clock is read before runtime state, so an allocation written after `now` is never judged by it.
   const now = (options.now ?? Date.now)()
-  const held = heldByRuntimeState()
+  const held = await heldByRuntimeState()
   const swept = await platformSweepWorktrees({
     ...(options.roots === undefined ? {} : { roots: options.roots }),
     held: heldWorktrees(held),
@@ -180,10 +190,7 @@ export async function sweepWorktrees(
  * agent-chat's policy (`unsaved-work.ts`). Ownership is joined on the branch, or on a live agent's
  * cwd (CC-277); an unknown owner is not a reason to destroy commits.
  */
-async function judgeByProductPolicy(
-  entry: SweptWorktree,
-  held: ReturnType<typeof heldByRuntimeState>,
-): Promise<SweptWorktree> {
+async function judgeByProductPolicy(entry: SweptWorktree, held: HeldAllocations): Promise<SweptWorktree> {
   if (entry.status === 'held' || entry.status === 'in-grace') return entry
   const base = held.get(entry.branch)?.allocation.ref?.base ?? 'HEAD'
   const safety = await inspectForRelease(entry.gitRoot, entry.worktree, entry.branch, base)
@@ -216,7 +223,7 @@ export async function reclaim(
   if (entry.status !== 'reclaimable' && options.force !== true)
     return { ok: false, reason: `${entry.branch} is ${entry.status} — ${entry.detail}` }
 
-  const alloc = heldByRuntimeState().get(entry.branch)
+  const alloc = (await heldByRuntimeState()).get(entry.branch)
   const allocation: Allocation = alloc?.allocation ?? {
     cwd: entry.worktree,
     ref: { branch: entry.branch, worktree: entry.worktree, gitRoot: entry.gitRoot },

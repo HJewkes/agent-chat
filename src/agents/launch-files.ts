@@ -589,6 +589,15 @@ export function readRuntimeState(agentId: string): RuntimeState | undefined {
   }
 }
 
+/** {@link readRuntimeState} without holding the event loop, for a scan of every agent. */
+export async function readRuntimeStateAsync(agentId: string): Promise<RuntimeState | undefined> {
+  try {
+    return JSON.parse(await fs.promises.readFile(runtimeStatePath(agentId), 'utf8')) as RuntimeState
+  } catch {
+    return undefined
+  }
+}
+
 /**
  * Dropped once the agent is retired, so a released allocation can never be
  * released a second time. Worktree release runs `worktree remove` and
