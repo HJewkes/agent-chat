@@ -399,8 +399,11 @@ pilot and a default install can coexist: `~/.agent-chat-pilot` installs
 path never change. Logs keep their file names under `$XDG_STATE_HOME` (else `~/.local/state`),
 for example `~/.local/state/agent-chat-burndown/burndown.log`. `install` runs `daemon-reload`
 and `enable --now` on the timer; the timer's elapsed `OnBootSec` starts one tick at once, as
-launchd's kickstart does. `uninstall` runs `disable --now`, removes the units and reloads;
-`job-status` reads `systemctl --user show`. The units only fire while the user manager runs, so
+launchd's kickstart does. `uninstall` runs `disable --now` on the timer and `stop`
+on the service, which ends a tick in progress, then removes the units and reloads. If either call
+fails it exits non-zero and keeps the unit files for a retry; units that were never installed are
+not a failure. `job-status` reads `systemctl --user show`, and prints `show failed` with
+systemctl's error when that call fails. The units only fire while the user manager runs, so
 a server needs `loginctl enable-linger`.
 
 ## Event-driven ticks (CC-1111)

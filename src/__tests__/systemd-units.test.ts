@@ -211,13 +211,17 @@ describe('watchdog on Linux', () => {
     expect(calls.at(-1)).toBe('--user restart agent-chat-seat-watchdog.timer')
   })
 
-  it('uninstalls by disabling the timer, removing both units and reloading', () => {
+  it('uninstalls by disabling the timer, stopping a running tick, removing both units and reloading', () => {
     const { systemctl, calls } = fakeSystemctl()
     const host = linuxHost(systemctl)
     watchdogInstallOn(host)
     calls.length = 0
     expect(watchdogUninstallOn(host).ok).toBe(true)
-    expect(calls).toEqual(['--user disable --now agent-chat-seat-watchdog.timer', '--user daemon-reload'])
+    expect(calls).toEqual([
+      '--user disable --now agent-chat-seat-watchdog.timer',
+      '--user stop agent-chat-seat-watchdog.service',
+      '--user daemon-reload',
+    ])
     expect(fs.readdirSync(host.unitDir)).toEqual([])
   })
 
@@ -239,6 +243,79 @@ describe('watchdog on Linux', () => {
     expect(watchdogStatusOn(linuxHost(systemctl)).lines).toEqual([
       'systemd agent-chat-seat-watchdog.service not loaded',
       'systemd agent-chat-seat-watchdog.timer not loaded',
+    ])
+  })
+})
+
+/** Fails each verb named in `failing` with its stderr; `show` otherwise answers `shown`. */
+function failingSystemctl(failing: Record<string, string>, shown = ''): ReturnType<typeof fakeSystemctl> {
+  const { systemctl: answer, calls } = fakeSystemctl(shown)
+  const systemctl: Systemctl = args => {
+    const result = answer(args)
+    const stderr = failing[args[1] ?? '']
+    return stderr === undefined ? result : { code: 1, stdout: '', stderr: `${stderr}\n` }
+  }
+  return { systemctl, calls }
+}
+
+const LOADED = 'LoadState=loaded\nActiveState=active\nSubState=running\n'
+const NO_BUS = 'Failed to connect to user scope bus'
+
+describe('when systemctl fails on Linux', () => {
+  beforeEach(() => {
+    delete process.env.AGENT_CHAT_HOME
+  })
+
+  it.each(['disable', 'stop'])('fails the uninstall with stderr and keeps the units when %s fails', verb => {
+    const { systemctl, calls } = failingSystemctl({ [verb]: 'Access denied' }, LOADED)
+    const host = linuxHost(systemctl)
+    watchdogInstallOn(host)
+    calls.length = 0
+    const report = watchdogUninstallOn(host)
+    expect(report.ok).toBe(false)
+    expect(report.lines).toContain('  exit 1: Access denied')
+    expect(calls).toContain('--user stop agent-chat-seat-watchdog.service')
+    expect(fs.readdirSync(host.unitDir)).toHaveLength(2)
+  })
+
+  it('fails the uninstall with stderr when only the final daemon-reload fails', () => {
+    const host = linuxHost(fakeSystemctl().systemctl)
+    watchdogInstallOn(host)
+    const { systemctl } = failingSystemctl({ 'daemon-reload': 'Reload refused' })
+    const report = watchdogUninstallOn({ ...host, systemctl })
+    expect(report.ok).toBe(false)
+    expect(report.lines.at(-1)).toBe('  exit 1: Reload refused')
+  })
+
+  it('uninstalls cleanly when the units were never installed', () => {
+    const { systemctl } = failingSystemctl(
+      { disable: 'Unit does not exist', stop: 'Unit not loaded' },
+      'LoadState=not-found\nActiveState=inactive\nSubState=dead\n',
+    )
+    const report = burndownUninstallOn(linuxHost(systemctl))
+    expect(report.ok).toBe(true)
+    expect(report.lines).toContain('  agent-chat-burndown.service is not installed')
+    expect(report.lines).toContain('no unit files')
+  })
+
+  it('fails the uninstall when a tick outlives its unit file and cannot be stopped', () => {
+    const { systemctl } = failingSystemctl(
+      { stop: 'Access denied' },
+      'LoadState=not-found\nActiveState=activating\nSubState=start\n',
+    )
+    expect(watchdogUninstallOn(linuxHost(systemctl)).ok).toBe(false)
+  })
+
+  it('does not take an unreachable user manager for units that are not installed', () => {
+    const { systemctl } = failingSystemctl({ disable: NO_BUS, stop: NO_BUS, show: NO_BUS })
+    expect(watchdogUninstallOn(linuxHost(systemctl)).ok).toBe(false)
+  })
+
+  it('reports a failed show as such, not as an unloaded unit', () => {
+    const { systemctl } = failingSystemctl({ show: NO_BUS })
+    expect(watchdogStatusOn(linuxHost(systemctl)).lines).toEqual([
+      `systemd agent-chat-seat-watchdog.service show failed, exit 1: ${NO_BUS}`,
+      `systemd agent-chat-seat-watchdog.timer show failed, exit 1: ${NO_BUS}`,
     ])
   })
 })
@@ -294,7 +371,11 @@ describe('burndown job', () => {
     const { systemctl, calls } = fakeSystemctl('LoadState=loaded\nActiveState=active\nSubState=waiting\n')
     const host = linuxHost(systemctl)
     burndownUninstallOn(host)
-    expect(calls[0]).toBe('--user disable --now agent-chat-burndown.timer')
+    expect(calls).toEqual([
+      '--user disable --now agent-chat-burndown.timer',
+      '--user stop agent-chat-burndown.service',
+      '--user daemon-reload',
+    ])
     expect(burndownJobStatusOn(host).lines).toEqual([
       'systemd agent-chat-burndown.service active (waiting)',
       'systemd agent-chat-burndown.timer active (waiting)',
@@ -532,7 +613,11 @@ describe('watchdog home (CC-819)', () => {
     watchdogInstallOn(host, { agentChatHome: PILOT })
     calls.length = 0
     expect(watchdogUninstallOn(host, { agentChatHome: PILOT }).ok).toBe(true)
-    expect(calls).toEqual([`--user disable --now ${WATCHDOG}-pilot.timer`, '--user daemon-reload'])
+    expect(calls).toEqual([
+      `--user disable --now ${WATCHDOG}-pilot.timer`,
+      `--user stop ${WATCHDOG}-pilot.service`,
+      '--user daemon-reload',
+    ])
     expect(fs.readdirSync(host.unitDir)).toEqual([])
     expect(watchdogStatusOn(host, { agentChatHome: PILOT }).lines).toEqual([
       `systemd ${WATCHDOG}-pilot.service not loaded`,

@@ -80,6 +80,8 @@ const pad = (minute: number): string => String(minute).padStart(2, '0')
 function triggerLines(schedule: Exclude<PlistSchedule, { kind: 'keep-alive' }>): string[] {
   if (schedule.kind === 'interval')
     return [`OnBootSec=${schedule.seconds}s`, `OnUnitActiveSec=${schedule.seconds}s`]
+  // No Persistent=true: a catch-up run at boot or re-enable would come before the next scheduled minute,
+  // counting as an extra idle run for the watchdog and pinging seats whose own cron is not back yet.
   return schedule.minutes.map(m => `OnCalendar=*-*-* *:${pad(m)}:00`)
 }
 
