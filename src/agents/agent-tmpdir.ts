@@ -117,25 +117,33 @@ function unlockTree(dir: string): void {
  */
 async function reclaimTree(dir: string, budget: UnlockBudget): Promise<UnlockResult> {
   const result: UnlockResult = { complete: true, inodes: 0 }
-  await reclaimDir(dir, budget, result)
+  // A child is counted by the walk that listed it; the top path has no such caller.
+  if (!(await reclaimDir(dir, budget, result))) result.inodes++
   return result
 }
 
-async function reclaimDir(dir: string, budget: UnlockBudget, result: UnlockResult): Promise<void> {
+/** false when `dir` turned out not to be a directory and was unlinked instead of walked. */
+async function reclaimDir(dir: string, budget: UnlockBudget, result: UnlockResult): Promise<boolean> {
   const stat = await fs.promises.lstat(dir).catch(missingAsUndefined)
-  if (stat === undefined) return
+  if (stat === undefined) return true
+  // CC-1708: it may have been swapped since it was listed; chmod and readdir would follow a link.
+  if (!stat.isDirectory()) {
+    await fs.promises.unlink(dir).catch(missingAsUndefined)
+    return false
+  }
   if ((stat.mode & 0o700) !== 0o700) await fs.promises.chmod(dir, stat.mode | 0o700)
   for (const entry of await fs.promises.readdir(dir, { withFileTypes: true })) {
     if (budget.now() > budget.deadline) result.complete = false
-    if (!result.complete) return
+    if (!result.complete) return true
     const child = `${dir}/${entry.name}`
     if (entry.isDirectory()) await reclaimDir(child, budget, result)
     else await fs.promises.unlink(child).catch(missingAsUndefined)
     result.inodes++
   }
-  if (!result.complete) return
+  if (!result.complete) return true
   await fs.promises.rmdir(dir)
   result.inodes++
+  return true
 }
 
 function missingAsUndefined(err: unknown): undefined {

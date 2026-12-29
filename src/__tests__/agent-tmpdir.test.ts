@@ -1080,3 +1080,63 @@ describe('sweeping a real read-only tree (CC-1702)', () => {
     }
   })
 })
+
+describe('reclaiming a path that is no longer a directory (CC-1708)', () => {
+  const reclaim = (target: string) => realTmpFs.reclaimTree!(target, { now: () => 0, deadline: 1 })
+  const inTemp = async (body: (root: string) => Promise<void>) => {
+    const root = nodeFs.mkdtempSync(path.join(os.tmpdir(), 'cc1708-'))
+    try {
+      await body(root)
+    } finally {
+      nodeFs.rmSync(root, { recursive: true, force: true })
+    }
+  }
+
+  it('unlinks a symlink to a directory and leaves the target’s mode and files alone', () =>
+    inTemp(async root => {
+      const outside = path.join(root, 'outside')
+      const link = path.join(root, 'link')
+      nodeFs.mkdirSync(outside)
+      nodeFs.writeFileSync(path.join(outside, 'keep'), 'x')
+      nodeFs.chmodSync(outside, 0o500)
+      nodeFs.symlinkSync(outside, link)
+
+      try {
+        const result = await reclaim(link)
+
+        expect(result).toEqual({ complete: true, inodes: 1 })
+        expect(() => nodeFs.lstatSync(link)).toThrow('ENOENT')
+        expect(nodeFs.statSync(outside).mode & 0o777).toBe(0o500)
+        expect(nodeFs.readFileSync(path.join(outside, 'keep'), 'utf8')).toBe('x')
+      } finally {
+        nodeFs.chmodSync(outside, 0o700)
+      }
+    }))
+
+  it('unlinks a symlink to a file and keeps the file', () =>
+    inTemp(async root => {
+      const file = path.join(root, 'file')
+      const link = path.join(root, 'link')
+      nodeFs.writeFileSync(file, 'x', { mode: 0o400 })
+      nodeFs.symlinkSync(file, link)
+
+      const result = await reclaim(link)
+
+      expect(result).toEqual({ complete: true, inodes: 1 })
+      expect(() => nodeFs.lstatSync(link)).toThrow('ENOENT')
+      expect(nodeFs.statSync(file).mode & 0o777).toBe(0o400)
+      expect(nodeFs.readFileSync(file, 'utf8')).toBe('x')
+    }))
+
+  it('still reclaims an ordinary tree', () =>
+    inTemp(async root => {
+      const tree = path.join(root, 'tree')
+      nodeFs.mkdirSync(path.join(tree, 'sub'), { recursive: true })
+      nodeFs.writeFileSync(path.join(tree, 'sub', 'f'), 'x')
+
+      const result = await reclaim(tree)
+
+      expect(result.complete).toBe(true)
+      expect(nodeFs.existsSync(tree)).toBe(false)
+    }))
+})
