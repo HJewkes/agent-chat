@@ -94,7 +94,7 @@ const INERT_OPERANDS = new Set(['echo', 'git', 'gh'])
 // These assign to a NAME[subscript] operand only when given an option, such as printf's or print's -v.
 const INERT_WITHOUT_OPTIONS = new Set(['printf', 'print'])
 // A function or alias may give an inert name another meaning.
-const REDEFINES = /\b(?:alias|function)\b|\(\s*\)/
+export const REDEFINES = /\b(?:alias|function)\b|\(\s*\)/
 const GLOB = '*?[{'
 // A group the splitter can end without doubt: no quote, escape, blank, `$`, backtick or operator inside.
 const PLAIN_GROUP = /^\([^\s()'"\\`$;&<>]*\)$/

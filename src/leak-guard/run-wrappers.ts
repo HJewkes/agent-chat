@@ -93,6 +93,27 @@ export function findClauses(marked: readonly string[], from = 0): FindCall {
   return { clauses }
 }
 
+const PATH_PRIMARIES: ReadonlySet<string> = new Set(['-path', '-ipath'])
+
+/**
+ * The index of each `-path` and `-ipath` in `marked` that is surely find's own primary, from index
+ * `from`. The scan stops at the first action clause, whose words are another command's, and at the
+ * first word it cannot read, which may expand to `-exec`.
+ */
+export function findPathPrimaries(marked: readonly string[], from: number): number[] {
+  const found: number[] = []
+  let i = from
+  while (i < marked.length) {
+    const word = marked[i] as string
+    if (hidden(word) || FIND_ACTIONS.has(word)) return found
+    if (PATH_PRIMARIES.has(word)) found.push(i)
+    const next = i + 1 + findValueCount(word)
+    if (marked.slice(i + 1, next).some(hidden)) return found
+    i = next
+  }
+  return found
+}
+
 /**
  * How the guard must read an allowlisted option's value. GNU parallel runs some numeric values
  * through perl `eval` to apply units (`--memfree`, `--delay`, `--timeout`), so a `numeric` value

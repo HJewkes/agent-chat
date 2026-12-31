@@ -1312,7 +1312,11 @@ or alias named git runs before any file. That covers `path=($X $path)`, `command
 `BASH_CMDS[git]=/bin/echo`, `typeset path=(...)`, `read -A path`, `for path in ...` and
 `${path:=...}`. A lowercase name is zsh's and a common word, so it counts only where a word names
 it as a variable: `src/path.ts` and `git log -- path` do not count, and a bare operand does
-(`cd path && git status` and `cd functions && git status` are known false denies). The builtins that
+(`cd path && git status` and `cd functions && git status` are known false denies). The one exemption
+is `find`'s own `-path` and `-ipath` primaries (CC-1761), so `find . -not -path '*/dist/*'` is
+allowed. It needs `find` written as the command word on a line that defines no function or alias,
+and it ends at the first `-exec`, `-execdir`, `-ok` or `-okdir` and at the first word holding an
+expansion, which may be one of those: `find ~/x -path '*/dist/*'` is a known false deny. The builtins that
 write the hash table, `COMMAND_LOOKUP_BUILTINS` (`hash -p <file> git` in bash, `hash git=<file>` in
 zsh), deny when given any word the guard cannot read; a literal `hash -p /usr/bin/git git` names a
 file as a literal `PATH` does and stays allowed. Known gap: the `alias` builtin itself.
