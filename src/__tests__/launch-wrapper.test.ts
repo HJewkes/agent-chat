@@ -4,7 +4,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { canWrap, startScript, wrapperScript } from '../agents/launch-wrapper.js'
+import { canWrap, startPath, startScript, wrapperPath, wrapperScript } from '../agents/launch-wrapper.js'
 import type { LaunchPlan } from '../agents/types.js'
 import { startVerdictBroker } from './helpers/verdict-broker.js'
 
@@ -142,6 +142,65 @@ describe('the exit run-agent passes on', () => {
 
     expect(ended.code).toBe(5)
   })
+})
+
+/**
+ * The race is a few microseconds wide, so the stand-in claude sends the signal itself on its way
+ * out, and each case runs the wrapper many times. `launch-exit-main` plays no part in it.
+ */
+describe.runIf(process.platform === 'linux')('a signal landing as claude ends', () => {
+  const RUNS = 300
+  const AT_ONCE = 10
+
+  /** How one wrapper run ended: its exit code, and what launcher.log says without times and pids. */
+  function endOf(run: number, claude: string): Promise<string> {
+    const dir = path.join(stateDir, `run-${run}`)
+    fs.mkdirSync(dir)
+    fs.writeFileSync(startPath(dir), `exec /bin/sh -c '${claude}'\n`)
+    const spec = { agentId, agentDir: dir, title: 'seat', label: 'l', node: '/bin/true', exitArgs: [] }
+    fs.writeFileSync(wrapperPath(dir), wrapperScript(spec))
+    const child = spawn('/bin/sh', [wrapperPath(dir)], { detached: true, stdio: 'ignore' })
+    return new Promise(resolve =>
+      child.on('close', code => {
+        const log = fs.readFileSync(path.join(dir, 'launcher.log'), 'utf8')
+        const events = log.match(/received SIG\w+|exited code=.*/g) ?? []
+        resolve([`exit ${code}`, ...events].join(', '))
+      }),
+    )
+  }
+
+  async function distinctEnds(claude: string): Promise<string[]> {
+    const ends = new Set<string>()
+    for (let run = 0; run < RUNS; run += AT_ONCE) {
+      const batch = Array.from({ length: AT_ONCE }, (_, i) => endOf(run + i, claude))
+      for (const end of await Promise.all(batch)) ends.add(end)
+    }
+    return [...ends]
+  }
+
+  it.each([
+    [
+      'the signal that killed the whole group',
+      'kill -TERM 0; sleep 9',
+      'exit 128, received SIGTERM, exited code=none signal=SIGTERM',
+    ],
+    [
+      'claude’s own zero exit',
+      'kill -HUP $PPID; exit 0',
+      'exit 0, received SIGHUP, exited code=0 signal=none',
+    ],
+    [
+      'claude’s own failing exit',
+      'kill -HUP $PPID; exit 7',
+      'exit 7, received SIGHUP, exited code=7 signal=none',
+    ],
+  ])(
+    'is reported as %s, every time',
+    async (_what, claude, expected) => {
+      expect(await distinctEnds(`trap "" HUP; ${claude}`)).toEqual([expected])
+    },
+    60_000,
+  )
 })
 
 /** Everything claude inherits that a shell could change. The launcher's own pid is the one honest difference. */

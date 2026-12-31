@@ -86,7 +86,12 @@ const jobsPath = launchFile('launch-jobs')
 
 /**
  * The script that waits on claude. It is one function called on the last line, so the shell has
- * read all of it before it waits, and the file can go. `wait` returns early when a trapped signal lands, hence the loop.
+ * read all of it before it waits, and the file can go.
+ *
+ * `wait` returns early when a trapped signal lands, hence the loop. Once `wait` has returned
+ * claude's own status, dash gives claude's job slot to the next command it forks, and the status
+ * and `jobs` line are lost. So the trap runs builtins only, and signals are logged either while
+ * claude is unreaped (`kill -0` finds it) or after `read_status`.
  */
 export function wrapperScript(spec: WrapperSpec): string {
   const q = shellQuote
@@ -97,27 +102,35 @@ log() {
   printf '%s %s %s\\n' "$(/bin/date -u +%Y-%m-%dT%H:%M:%S.%3NZ)" ${q(spec.title)} "$1" 2>/dev/null >>${q(launcherLogPath(spec.agentDir))}
 }
 forward() {
-  caught=$1
-  log "received SIG$1 sender_pid=unavailable $(/bin/ps -o ppid=,pgid= -p $$ | { read -r ppid pgid; echo "ppid=\${ppid:-unknown} pgid=\${pgid:-unknown}"; })"
+  received="$received$1 "
   [ -z "$pid" ] || kill -s "$1" "$pid" 2>/dev/null
 }
+log_received() {
+  while [ -n "$received" ]; do
+    log "received SIG\${received%% *} sender_pid=unavailable $(/bin/ps -o ppid=,pgid= -p $$ | { read -r ppid pgid; echo "ppid=\${ppid:-unknown} pgid=\${pgid:-unknown}"; })"
+    received=\${received#* }
+  done
+}
 main() {
-  pid=; caught=
+  pid=; received=
   trap 'forward TERM' TERM; trap 'forward INT' INT; trap 'forward HUP' HUP
   exec 3<&0
   { . ${q(startPath(spec.agentDir))}; } <&3 3<&- &
   pid=$!
-  [ -z "$caught" ] || kill -s "$caught" "$pid" 2>/dev/null
+  for early in $received; do kill -s "$early" "$pid" 2>/dev/null; done
   while :; do
-    caught=
     wait "$pid" 2>/dev/null; status=$?
-    [ -n "$caught" ] || break
+    [ -n "$received" ] || break
+    kill -0 "$pid" 2>/dev/null || { wait "$pid" 2>/dev/null; status=$?; break; }
+    log_received
   done
   claude=$pid; pid=
   read_status "$status" ${q(jobsPath(spec.agentDir))}
+  log_received
   log "child pid=$claude exited code=$code signal=$signal"
   echo ${q(`${spec.label}: agent=${spec.agentId} exited`)} "code=$code signal=$signal" >&2
   ${[spec.node, exitMain].map(q).join(' ')} $$ ${spec.exitArgs.map(q).join(' ')}
+  log_received
   [ "$signal" = none ] || exit 128
   exit "$code"
 }
