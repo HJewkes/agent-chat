@@ -9,7 +9,7 @@ import { agentDir, cliEntry } from '../paths.js'
 import type { IsolationName, SurfaceName } from '../protocol.js'
 import { inboxSpoolDir } from '../server/inbox-spool.js'
 import type { Allocation } from './isolation/index.js'
-import { readLaunchPlan as readPlanFile, relaunchScript } from '@titan-design/agent-surface'
+import { readLaunchPlan as readPlanFile, relaunchScript, shellQuote } from '@titan-design/agent-surface'
 import { defaultConfigDir } from './config-dir.js'
 import { agentChatLauncher, relaunchScriptPath } from './launcher.js'
 import { AGENT_CHAT_PLUGIN } from './launch-plan.js'
@@ -102,8 +102,6 @@ export function clearSuperseded(agentId: string): void {
 
 /** The hook gives up this long before Claude Code would kill it, so it can withdraw its row itself. */
 const HOOK_DEADLINE_MARGIN_S = 10
-
-const shellQuote = (value: string): string => `'${value.replaceAll("'", `'\\''`)}'`
 
 const hookCommand = (entry: string, verb: string): string =>
   `${shellQuote(process.execPath)} ${shellQuote(entry)} ${verb}`

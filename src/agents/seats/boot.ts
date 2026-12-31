@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { shellQuote } from '@titan-design/agent-surface'
 import { isSeatName, parseSeat } from './charter.js'
 import {
   INBOX_TAIL,
@@ -173,8 +174,6 @@ function nextLines({ next }: SeatBoot): string[] {
     ...(more > 0 ? [`+${more} more`] : []),
   ]
 }
-
-const shellQuote = (text: string): string => `'${text.replaceAll("'", `'\\''`)}'`
 
 /** CC-315: seats hand-edited queue files with heredocs; name the verbs where they look, with a runnable path. */
 function queueEditLine({ seat, queue, queueScript: script }: SeatBoot): string[] {
