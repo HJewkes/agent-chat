@@ -226,6 +226,10 @@ describe('dataFence', () => {
     expect(fenced).toContain('`````review\n')
     expect(fenced.endsWith('\n`````')).toBe(true)
   })
+
+  it('refuses a label containing a backtick', () => {
+    expect(() => dataFence('review`', 'body')).toThrow(RangeError)
+  })
 })
 
 describe('verifySection', () => {
