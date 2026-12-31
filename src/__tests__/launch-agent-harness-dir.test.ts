@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { launchExitHook } from '../agents/launch-agent.js'
+import { launchExitHook } from '../agents/launch-exit.js'
 
 const HOME = '/home/example'
 

@@ -712,6 +712,15 @@ carries a fixed short string with an 8-char id in it, which sidesteps every
 quoting problem the pane approach otherwise has. The same file is what makes
 resume cheap: it is already on disk.
 
+On Linux `run-agent` does not stay beside claude as a node process (CC-1787). After its setup it
+execve's into a small `/bin/sh` script in the agent's dir, on the same pid, which starts claude,
+forwards TERM, INT and HUP, logs to `launcher.log`, waits, runs one short node
+(`launch-exit-main.js`) to clean up, and exits with claude's code, or 128 when a signal killed it.
+Every plan value in that script is single-quoted. The pid and the `run-agent <id>` argv are what the
+broker, the reapers and the nested-claude check look for, so both stay. macOS, a `sh` that is not
+dash, an `env` without `--default-signal`, or a plan the shell cannot carry exactly keeps the node
+launcher.
+
 #### 5.4 The iTerm surface, and the problem nobody expects
 
 `iterm-panes.sh` bakes in two hard-won lessons and both must survive the port:

@@ -10,25 +10,17 @@ import {
 import { withShimOnPath, writeGhShim } from '../gh-shim/install.js'
 import { gitMirrorDirFor } from '../leak-guard/git-mirror.js'
 import { GIT_SHIM_DIR_ENV } from '../leak-guard/git-shim.js'
-import { removeGhWriteKey, writeGhWriteKey } from '../gh-shim/write-key.js'
+import { writeGhWriteKey } from '../gh-shim/write-key.js'
 import { agentDir, distDir, ghShimDir, ghWriteKeysDir, home } from '../paths.js'
 import { pinnedGitEnv } from '../git.js'
 import { agentEnv, type AgentEnvOptions } from './agent-env.js'
 import { resolveBasePath } from './base-path.js'
 import { recordClaudeBin, resolveClaudeBin } from './claude-bin.js'
 import { DEFAULT_ACCOUNT_ENV } from './config-dir.js'
-import { resolveOrphanReapKill } from '../config.js'
-import { logEvent } from '../broker/log.js'
 import { LAUNCHER_PID_ENV } from './launcher.js'
-import { reapOwnLaunch, realExitDeps } from './orphan-reap.js'
-import {
-  diskHarnessRoot,
-  diskTmpRoot,
-  realExitTmpDeps,
-  removeOwnTmpDir,
-  TMP_ROOT,
-  type AgentTmpRequest,
-} from './agent-tmpdir.js'
+import { diskTmpRoot, TMP_ROOT, type AgentTmpRequest } from './agent-tmpdir.js'
+import { launchExitHook } from './launch-exit.js'
+import { becomeWrapper, prepareWrapper, type WrappedLaunch } from './launch-wrapper.js'
 import { watchLauncherSignals } from './launcher-signals.js'
 import { diskPaneSources } from './pane-sources.js'
 import { readLaunchPlan } from './launch-files.js'
@@ -146,8 +138,10 @@ export function launchTmpRoot(
   return platform === 'linux' ? diskTmpRoot(homeDir) : TMP_ROOT
 }
 
+export type LaunchOptions = RunAgentOptions & { baseEnv: Record<string, string> }
+
 /** `agentEnv()`, never `process.env`: the launched agent must not inherit the broker's credentials. */
-export function launchOptions(agentId: string, name?: string, tmp: LaunchTmp = {}): RunAgentOptions {
+export function launchOptions(agentId: string, name?: string, tmp: LaunchTmp = {}): LaunchOptions {
   const options = name === undefined ? {} : { agentTmp: { ...tmp, name, pid: process.pid } }
   return {
     agentDir: agentDir(agentId),
@@ -200,10 +194,29 @@ export async function runAgentVerb(
   const root = launchTmpRoot()
   const options = launchOptions(agentId, name, { root })
   const plan = withScratchAddDir(shimmed, reviewerScratchDir({ ...options.baseEnv, ...shimmed.env }))
-  watchLauncherSignals(agentDir(agentId), plan.title || agentId)
   mintGhWriteKey(agentId)
+  const exitArgs = [agentId, root, ...(name === undefined ? [] : [name])]
+  const wrapper = wrapperFor(plan, options, exitArgs)
+  if (wrapper !== undefined) becomeWrapper(wrapper, plan, options)
+  watchLauncherSignals(agentDir(agentId), plan.title || agentId)
   process.on('exit', launchExitHook(agentId, name, root))
   runAgent(plan, options)
+}
+
+/** CC-1787: the shell to become, or undefined to wait on claude in this process as before. */
+function wrapperFor(
+  plan: LaunchPlan,
+  options: LaunchOptions,
+  exitArgs: readonly string[],
+): WrappedLaunch | undefined {
+  try {
+    return prepareWrapper(plan, resolveBin(plan.bin), options, exitArgs)
+  } catch (err) {
+    // An unresolved claude is reported by runAgent, which exits 127 for it.
+    if (!(err instanceof LaunchBinUnresolved))
+      process.stderr.write(`agent-chat run-agent: launching from node: ${(err as Error).message}\n`)
+    return undefined
+  }
 }
 
 /**
@@ -215,39 +228,6 @@ function mintGhWriteKey(agentId: string): void {
     writeGhWriteKey(agentId)
   } catch (err) {
     process.stderr.write(`agent-chat run-agent: gh-write key not written: ${(err as Error).message}\n`)
-  }
-}
-
-export interface LaunchExitSteps {
-  reap: typeof reapOwnLaunch
-  removeTmp: typeof removeOwnTmpDir
-  removeKey: typeof removeGhWriteKey
-}
-
-const realExitSteps: LaunchExitSteps = {
-  reap: reapOwnLaunch,
-  removeTmp: removeOwnTmpDir,
-  removeKey: removeGhWriteKey,
-}
-
-/**
- * Reaps the launch's orphans and removes its gh-write key, then removes its TMPDIR from the same
- * root it was made under, and its Claude Code harness dir (CC-1266).
- */
-export function launchExitHook(
-  agentId: string,
-  name: string | undefined,
-  root: string,
-  steps: LaunchExitSteps = realExitSteps,
-  homeDir: string = os.homedir(),
-): () => void {
-  return () => {
-    steps.reap(agentId, process.pid, realExitDeps(logEvent, resolveOrphanReapKill()))
-    steps.removeKey(agentId)
-    if (name === undefined) return
-    const deps = realExitTmpDeps(logEvent)
-    steps.removeTmp(name, agentId, process.pid, deps, root)
-    steps.removeTmp(name, agentId, process.pid, deps, diskHarnessRoot(homeDir))
   }
 }
 

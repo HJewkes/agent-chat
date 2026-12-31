@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { TmpFs, TmpStat } from '../agents/agent-tmpdir.js'
-import { launchExitHook, launchOptions, launchTmpRoot } from '../agents/launch-agent.js'
+import { launchOptions, launchTmpRoot } from '../agents/launch-agent.js'
+import { launchExitHook } from '../agents/launch-exit.js'
 
 const UID = 1000
 const HOME = '/home/example'
