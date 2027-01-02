@@ -683,6 +683,51 @@ describe('refusing to park what the removal would lose', () => {
     expect(fs.existsSync(path.join(agent.cwd, 'scratch.md'))).toBe(true)
   })
 
+  function writeTestResults(worktree: string): void {
+    const files = [
+      'test-results/.last-run.json',
+      'packages/ui/test-results/.last-run.json',
+      'packages/ui/test-results/some-case/error-context.md',
+      'packages/ui/test-results/some-case/trace.zip',
+    ]
+    for (const file of files) {
+      fs.mkdirSync(path.dirname(path.join(worktree, file)), { recursive: true })
+      fs.writeFileSync(path.join(worktree, file), 'synthetic\n')
+    }
+  }
+
+  it('parks a tree whose only ignored files are Playwright test-results at any depth (CC-1497)', async () => {
+    const agent = await spawnIn('worker-a', makeRepo())
+    fs.writeFileSync(path.join(agent.cwd, '.gitignore'), 'test-results/\n')
+    git(['add', '.gitignore'], agent.cwd)
+    git(['commit', '-q', '-m', 'ignore'], agent.cwd)
+    writeTestResults(agent.cwd)
+    await exit(agent)
+
+    const parked = await sup.park('worker-a')
+
+    expect(parked).toMatchObject({ ok: true })
+    expect(fs.existsSync(agent.cwd)).toBe(false)
+  })
+
+  it('refuses an unlisted ignored file beside test-results, naming only it and the rule', async () => {
+    const agent = await spawnIn('worker-a', makeRepo())
+    fs.writeFileSync(path.join(agent.cwd, '.gitignore'), 'test-results/\nscratch.md\n')
+    git(['add', '.gitignore'], agent.cwd)
+    git(['commit', '-q', '-m', 'ignore'], agent.cwd)
+    writeTestResults(agent.cwd)
+    fs.writeFileSync(path.join(agent.cwd, 'scratch.md'), 'notes\n')
+    await exit(agent)
+
+    const parked = await sup.park('worker-a')
+
+    expect(parked).toMatchObject({
+      ok: false,
+      reason: expect.stringMatching(/\(scratch\.md\); park removes only ignored .*test-results/),
+    })
+    expect(fs.existsSync(path.join(agent.cwd, 'scratch.md'))).toBe(true)
+  })
+
   describe('a repo-declared generated file (CC-1582)', () => {
     async function withGeneratedGuide(declaration: string, extraIgnores = ''): Promise<AgentIdentity> {
       const agent = await spawnIn('worker-a', makeRepo())
@@ -883,11 +928,11 @@ describe('refusing to park what the removal would lose', () => {
       expect(fs.existsSync(agent.cwd)).toBe(false)
     })
 
-    it('refuses a test-results file beside api-extractor temp and a graph index, naming only it (CC-1344)', async () => {
-      const agent = await withCodewatchIgnored('.api-extractor-temp/\ntest-results/\n')
+    it('refuses a reports file beside api-extractor temp and a graph index, naming only it (CC-1344)', async () => {
+      const agent = await withCodewatchIgnored('.api-extractor-temp/\nreports/\n')
       writeGraphDb(agent.cwd, 0)
       writeApiExtractorTemp(agent.cwd)
-      const results = path.join(agent.cwd, 'packages', 'ui', 'test-results', 'x.json')
+      const results = path.join(agent.cwd, 'packages', 'ui', 'reports', 'x.json')
       fs.mkdirSync(path.dirname(results), { recursive: true })
       fs.writeFileSync(results, '{}\n')
       await exit(agent)
@@ -896,7 +941,7 @@ describe('refusing to park what the removal would lose', () => {
 
       expect(parked).toMatchObject({
         ok: false,
-        reason: expect.stringMatching(/\(packages\/ui\/test-results\/x\.json\); /),
+        reason: expect.stringMatching(/\(packages\/ui\/reports\/x\.json\); /),
       })
       expect(fs.existsSync(results)).toBe(true)
     })

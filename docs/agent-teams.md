@@ -1594,8 +1594,9 @@ the listing fails it refuses too, since the agent's process may have outlived th
 its branch and pushed. Pushed means under any origin branch name. If origin deleted that branch
 after a squash merge, park instead accepts a merged PR whose head holds HEAD. It looks for that PR
 on HEAD's own branch and on each origin branch whose tracking ref holds HEAD (CC-1581). Ignored files block the removal unless they are `node_modules`, `dist`,
-`coverage`, `.turbo`, `.api-extractor-temp` (CC-1258), an `.eslintcache` file, a `*.tsbuildinfo`
-file at any depth (a directory so named is searched, not trusted), or a top-level `.claude`
+`coverage`, `.turbo`, `.api-extractor-temp` (CC-1258), `test-results` (CC-1497, Playwright
+output), an `.eslintcache` file, a `*.tsbuildinfo` file at any depth (a directory so named is
+searched, not trusted), or a top-level `.claude`
 (CC-334). A repo can add its own generated files in a committed `.agent-chat/generated`: one exact
 tree-relative file path per line, `#` for comments, no globs or directories (CC-1582). Only the
 copy at HEAD counts, so an ignored or uncommitted declaration waives nothing.
