@@ -15,8 +15,8 @@ const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as {
   DatabaseSync: new (path: string, options?: { readOnly?: boolean }) => DatabaseSyncType
 }
 
-/** Ignored paths `git worktree remove` would delete that a build or agent-chat's own re-attach puts back. */
-const REGENERABLE_DIRS = ['node_modules', 'dist', 'coverage', '.turbo', '.api-extractor-temp']
+/** Ignored paths `git worktree remove` would delete that a build, a test run or agent-chat's own re-attach puts back. */
+const REGENERABLE_DIRS = ['node_modules', 'dist', 'coverage', '.turbo', '.api-extractor-temp', 'test-results']
 
 /** Tool caches that sit at any depth as single files. */
 const REGENERABLE_FILES = ['.eslintcache']
