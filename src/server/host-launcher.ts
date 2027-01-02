@@ -4,7 +4,7 @@ import path from 'node:path'
 import { clearSuperseded, markSuperseded, OFF_BROKER, writeLaunchFiles } from '../agents/launch-files.js'
 import { surfaceFor } from '../agents/launcher.js'
 import { SENSITIVE_DIRS } from '../agents/spawn-cwd.js'
-import { findTranscript } from '../agents/transcript.js'
+import { findTranscript, seenModel } from '../agents/transcript.js'
 import { launcherTrustRefusal } from '../agents/trust.js'
 import { surfaceBlockerFor } from '../agents/surface-resolution.js'
 import type { LaunchPlan } from '../agents/types.js'
@@ -146,12 +146,15 @@ const refused = (reason: string): HostAnswer => ({ ok: false, reason })
 
 type TranscriptVerdict = NonNullable<HostAnswer['transcript']>
 
+const accountDir = (paths: LocalPaths, homeDir: string): string =>
+  paths.configDir ?? path.join(homeDir, '.claude')
+
 /**
  * CC-1472: the session's transcript under the account it ran on. An account the spec leaves unset
  * is this machine's default one, never the launcher's own `CLAUDE_CONFIG_DIR`.
  */
 function transcriptVerdict(paths: LocalPaths, sessionId: string, homeDir: string): TranscriptVerdict {
-  const found = findTranscript(paths.cwd, sessionId, paths.configDir ?? path.join(homeDir, '.claude'))
+  const found = findTranscript(paths.cwd, sessionId, accountDir(paths, homeDir))
   return { path: found.path, found: found.exists }
 }
 
@@ -183,7 +186,11 @@ export function answerProbe(probe: HostProbe, identity: LauncherIdentity, deps: 
     return missing === undefined ? refused(paths) : { ...refused(paths), missing }
   }
   if (probe.resumeSession === undefined) return { ok: true }
-  return resumeAnswer(paths, probe.resumeSession, identity.host, deps.homeDir)
+  const answer = resumeAnswer(paths, probe.resumeSession, identity.host, deps.homeDir)
+  const seen = answer.ok
+    ? seenModel(paths.cwd, probe.resumeSession, accountDir(paths, deps.homeDir))
+    : undefined
+  return seen === undefined ? answer : { ...answer, seenModel: seen }
 }
 
 /** This machine's env with the predecessor's account, or none when it ran on the default one. */

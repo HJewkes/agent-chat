@@ -4,6 +4,7 @@ import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { LATEST_MODELS, latestOfClass } from '../agents/models.js'
 import { loadProfile } from '../agents/profiles.js'
+import { adoptedProfile } from '../agents/teleport-config.js'
 
 const dirs: string[] = []
 
@@ -58,5 +59,40 @@ describe('the modelPinned profile field', () => {
     expect(load({ modelPinned: 'yes' })).toMatchObject({
       error: expect.stringMatching(/"modelPinned" must be true or false/),
     })
+  })
+})
+
+describe('the model an adopted session continues on', () => {
+  const pin = { model: 'claude-opus-5-5[1m]', pinned: true }
+  const unpinned = { model: 'claude-opus-5-5', pinned: false }
+
+  it.each([
+    [
+      'an explicit model over everything',
+      { explicit: 'claude-opus-4-6', recorded: pin, seen: 'sonnet' },
+      'claude-opus-4-6',
+    ],
+    ['the pin when nothing was seen', { recorded: pin }, pin.model],
+    ['the pin when seen on it, dated', { recorded: pin, seen: 'claude-opus-5-5-20260101' }, pin.model],
+    [
+      'the seen model once it differs from the pin',
+      { recorded: pin, seen: 'claude-sonnet-5-5' },
+      LATEST_MODELS.sonnet,
+    ],
+    [
+      'a pinned alias while on its class',
+      { recorded: { model: 'opus', pinned: true }, seen: 'claude-opus-5-5' },
+      'opus',
+    ],
+    [
+      'the seen model once off a pinned alias',
+      { recorded: { model: 'sonnet', pinned: true }, seen: 'claude-opus-5-6' },
+      'claude-opus-5-6',
+    ],
+    ['the recorded model raised when unpinned', { recorded: unpinned }, LATEST_MODELS.opus],
+    ['the seen model raised when nothing is recorded', { seen: 'claude-opus-5-5' }, LATEST_MODELS.opus],
+    ['the harness default when nothing is known', {}, ''],
+  ])('is %s', (_scenario, sources, model) => {
+    expect(adoptedProfile(sources).model).toBe(model)
   })
 })

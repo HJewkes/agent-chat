@@ -1681,10 +1681,13 @@ describe('the model a spawn or teleport launches on', () => {
   const turnOn = (model: string): string =>
     `${JSON.stringify({ type: 'assistant', message: { role: 'assistant', model } })}\n`
 
-  it('keeps the explicit older model of an adopted teleport when its successor resumes', async () => {
-    const { agentId, transcript } = await teleportedOnto('claude-opus-5-5')
-    expect(modelOf(agentId)).toBe('claude-opus-5-5')
-    fs.writeFileSync(transcript, turnOn('claude-opus-5-5'))
+  it.each([
+    ['keeps the explicit older model', 'claude-opus-5-5', 'claude-opus-5-5[1m]'],
+    ['follows a switch to another model', 'claude-sonnet-5-6', 'claude-sonnet-5-6'],
+  ])('%s when the successor of an adopted teleport resumes', async (_scenario, observed, launched) => {
+    const { agentId, transcript } = await teleportedOnto('claude-opus-5-5[1m]')
+    expect(modelOf(agentId)).toBe('claude-opus-5-5[1m]')
+    fs.writeFileSync(transcript, turnOn(observed))
     const exit = (supervisor as unknown as { recordExit: (id: string, o: unknown) => Promise<void> })
       .recordExit
     await exit.call(supervisor, agentId, { code: 0, signal: null })
@@ -1693,8 +1696,27 @@ describe('the model a spawn or teleport launches on', () => {
     const resumed = await supervisor.resume('cc27', { surface: 'headless' })
 
     expect(resumed).toMatchObject({ ok: true, agentId })
-    expect(modelOf(agentId)).toBe('claude-opus-5-5')
+    expect(modelOf(agentId)).toBe(launched)
     expect(raises()).toEqual([])
+  })
+
+  it.each([
+    ['keeps the pin while a remote session reports it', 'claude-opus-5-5', 'claude-opus-5-5', true],
+    ['follows the model a remote session reports', 'claude-sonnet-5-6', 'claude-sonnet-5-6', undefined],
+    ['keeps the pin when a remote session reports nothing', undefined, 'claude-opus-5-5', true],
+  ])('%s', async (_scenario, reported, launched, pinned) => {
+    const { agentId, over } = await teleportedOnto('claude-opus-5-5')
+    await supervisor.teleport({
+      subject: subject(agentId, { ...over, host: 'caller-host' }),
+      handoff: 'h',
+      launchSeen: { channels: [], ...(reported === undefined ? {} : { model: reported }) },
+    })
+    const plan = supervisor.teleportPlan(agentId)
+    await vi.advanceTimersByTimeAsync(COUNTDOWN_MS)
+
+    const launch = (await plan).launch
+    expect(launch?.profile.model).toBe(launched)
+    expect(launch?.profile.modelPinned).toBe(pinned)
   })
 
   it.each([

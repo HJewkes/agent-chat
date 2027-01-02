@@ -26,6 +26,15 @@ export function latestOfClass(model: string): string {
   return rank(major, minor) < rank(newest[2], newest[3]) ? `${latest}${suffix}` : model
 }
 
+/** A transcript may add a date to the launched ID and never shows its `[1m]` suffix. */
+const bareModel = (model: string): string => model.replace(/\[[^\]]*\]$/, '').replace(/-\d{8}$/, '')
+
+/** Whether a session launched on `launched` and seen on `seen` has kept its model; an alias covers its class. */
+export function isSameModel(launched: string, seen: string): boolean {
+  const bare = bareModel(launched)
+  return bare === bareModel(seen) || bare === FULL_ID.exec(seen)?.[1]
+}
+
 /** {@link latestOfClass} for a launch, logging a raise. */
 export function raisedModel(model: string): string {
   const latest = latestOfClass(model)

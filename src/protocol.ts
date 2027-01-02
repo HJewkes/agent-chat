@@ -1427,6 +1427,8 @@ export type ClientMessage =
       reason?: string
       /** CC-1472: the launcher's verdict on a probe's `resumeSession`; absent from a launcher older than it. */
       transcript?: { path: string; found: boolean }
+      /** CC-1791: the model that session's transcript last shows; absent from a launcher older than it. */
+      seenModel?: string
       /** CC-1646: the probed path that does not exist on the launcher's machine. */
       missing?: HostProbeMissing
     }

@@ -158,7 +158,7 @@ import {
 import { pickAccount, rotationText, type RotationConfig, type RotationRecord } from './account-rotation.js'
 import { chooseAccount, LEAST_USED, remoteAccountDir, type AccountChoice } from './account-request.js'
 import type { AccountUsage } from './account-budget.js'
-import { configDir, findTranscript } from './transcript.js'
+import { configDir, findTranscript, seenModel } from './transcript.js'
 import { resolvePredecessor, type PredecessorResult } from './predecessor.js'
 import { contractOf, withReturnContract } from './return-contract.js'
 import {
@@ -244,7 +244,7 @@ import {
 } from './crash-loop.js'
 import { canonicalRootOf, gitRootOf, isTrusted, trustGap } from './trust.js'
 import { launchedByBroker, stoppedAt } from './identity.js'
-import { inheritedProfile, recordedPin } from './teleport-config.js'
+import { adoptedProfile, recordedModel } from './teleport-config.js'
 import { atLatestModel } from './models.js'
 import { agentDir, cliEntry, gitHooksDir, home, operatorHoldPath, profilesDir } from '../paths.js'
 import { laneHoldRefusal } from './seats/lane-hold.js'
@@ -5110,7 +5110,9 @@ export class Supervisor implements TeleportHost {
     const gone = this.goneCwd(identity)
     const blocked = resumeBlocker(identity, transcript, gone)
     if (blocked) return { ok: false, reason: blocked, transcript }
-    const profile = this.resumeProfile(identity, req.requestedBy)
+    const profile = this.resumeProfile(identity, req.requestedBy, () =>
+      seenModel(identity.cwd, identity.sessionId, identity.configDir),
+    )
     if ('error' in profile)
       return {
         ok: false,
@@ -5180,11 +5182,12 @@ export class Supervisor implements TeleportHost {
     const refused =
       identityBlocker(identity) ?? remoteResumeRefusal(identity, surface, this.resumeSite(route))
     if (refused !== undefined) return { ok: false, reason: refused }
-    const profile = this.resumeProfile(identity, req.requestedBy)
-    if ('error' in profile)
-      return { ok: false, reason: `cannot reload profile "${identity.profile}": ${profile.error}` }
     const probed = await probeTranscript(hosts.probe.bind(hosts), identity, surface, route.host)
     if ('refusal' in probed) return { ok: false, reason: probed.refusal, ...probed.verdict }
+    // After the probe, which carries the model only that machine's transcript shows.
+    const profile = this.resumeProfile(identity, req.requestedBy, () => probed.seenModel)
+    if ('error' in profile)
+      return { ok: false, reason: `cannot reload profile "${identity.profile}": ${profile.error}` }
     const { transcript } = probed
     warnings.push(...localCopyWarning(identityTranscript(identity), brokerHost(), route.host))
     const launch = resumeLaunchFor(identity, profile, { ...req, surface })
@@ -5272,10 +5275,14 @@ export class Supervisor implements TeleportHost {
   }
 
   /** CC-1453: a hand-started session's teleport successor runs on what it inherited, which no profile file holds. */
-  private resumeProfile(identity: AgentIdentity, by: string | undefined): AgentProfile | { error: string } {
+  private resumeProfile(
+    identity: AgentIdentity,
+    by: string | undefined,
+    seen: () => string | undefined,
+  ): AgentProfile | { error: string } {
     if (identity.origin === 'adopted') {
-      const meta = this.core.agents.spawnMeta(identity.agentId)
-      return atLatestModel(inheritedProfile(meta.model, recordedPin(meta) !== undefined))
+      const recorded = recordedModel(this.core.agents.spawnMeta(identity.agentId))
+      return adoptedProfile({ recorded, seen: seen() })
     }
     return this.loadLaunchableProfile(identity.profile, by)
   }

@@ -1,9 +1,8 @@
 import { isInteractiveSurface, SURFACE_NAMES, type AgentIdentity, type SurfaceName } from '../protocol.js'
 import { chooseSurface } from './surface-resolution.js'
 import type { TeleportSubject } from './teleport.js'
-import { observedModel } from './transcript.js'
 import type { AgentProfile } from './types.js'
-import { raisedModel } from './models.js'
+import { atLatestModel, isSameModel } from './models.js'
 
 /** The surface a remote caller that never reported its OS gets, as before CC-951. */
 const LEGACY_SURFACE: SurfaceName = 'iterm-tab'
@@ -64,8 +63,9 @@ export interface TeleportConfigInput {
   identity: AgentIdentity
   subject: TeleportSubject
   model?: string | undefined
-  /** CC-1791: the model an earlier teleport named for this session; see {@link recordedPin}. */
-  pinnedModel?: string | undefined
+  /** An adopted session's {@link AdoptedModelSources}, read by the caller: only it knows whose host the session is on. */
+  recorded?: RecordedModel | undefined
+  seenModel?: (() => string | undefined) | undefined
   /** An explicit surface from the caller: refused, never replaced, when the destination cannot run it. */
   requested?: SurfaceName | undefined
   /** The seat file's surface for the destination machine. */
@@ -106,36 +106,43 @@ export function teleportConfig(input: TeleportConfigInput): TeleportConfig | { e
   }
 }
 
-/** CC-1791: the model a teleport named for an adopted session's successor, which no profile file can pin. */
-export const recordedPin = (meta: Record<string, string>): string | undefined =>
-  meta.model_pinned === 'true' ? meta.model : undefined
+/** The model on an adopted session's spawn row, and whether a teleport named it on purpose. */
+export interface RecordedModel {
+  model: string
+  pinned: boolean
+}
 
-/** A transcript may add a date to the launched ID and never shows its `[1m]` suffix. */
-const bareModel = (model: string): string => model.replace(/\[[^\]]*\]$/, '').replace(/-\d{8}$/, '')
+export const recordedModel = (meta: Record<string, string>): RecordedModel | undefined =>
+  meta.model ? { model: meta.model, pinned: meta.model_pinned === 'true' } : undefined
 
-/** What an adopted session's successor runs on. A pin lapses once the session is seen on another model. */
-function adoptedProfile(
-  model: string | undefined,
-  pinnedModel: string | undefined,
-  observed: string | undefined,
-): AgentProfile {
-  if (model !== undefined) return inheritedProfile(model, true)
-  if (pinnedModel !== undefined && (observed === undefined || bareModel(observed) === bareModel(pinnedModel)))
-    return inheritedProfile(pinnedModel, true)
-  return inheritedProfile(observed === undefined ? undefined : raisedModel(observed))
+export interface AdoptedModelSources {
+  /** The `model` this request names. */
+  explicit?: string | undefined
+  recorded?: RecordedModel | undefined
+  /** What the session was last seen running on, which a `/model` switch changes. */
+  seen?: string | undefined
+}
+
+/**
+ * CC-1791: the one decision on what a hand-started session continues on, for a teleport and a resume,
+ * here or on another host. A named model wins. The recorded one, pin included, holds until the
+ * session is seen on another; then the seen one wins. Only a named or pinned model is not raised.
+ */
+export function adoptedProfile({ explicit, recorded, seen }: AdoptedModelSources): AgentProfile {
+  if (explicit !== undefined) return inheritedProfile(explicit, true)
+  if (recorded !== undefined && (seen === undefined || isSameModel(recorded.model, seen)))
+    return atLatestModel(inheritedProfile(recorded.model, recorded.pinned))
+  return atLatestModel(inheritedProfile(seen))
 }
 
 function baseConfig(
   input: TeleportConfigInput,
 ): { profile: AgentProfile; recorded: SurfaceName | undefined } | { error: string } {
-  const { identity, subject, model, pinnedModel, loadProfile } = input
+  const { identity, recorded, seenModel, loadProfile } = input
+  const model = input.model || undefined
   if (identity.origin === 'adopted') {
-    // The transcript is under the session's OWN config dir, which for a session
-    // on a dedicated account is not the broker's: without it the model could not
-    // be observed and every teleport of such a session silently fell back to the
-    // harness default (CC-100).
-    const observed = observedModel(subject.cwd, identity.sessionId, accountOf(subject, identity))
-    return { profile: adoptedProfile(model, pinnedModel, observed), recorded: undefined }
+    const profile = adoptedProfile({ explicit: model, recorded, seen: seenModel?.() })
+    return { profile, recorded: undefined }
   }
   const profile = loadProfile(identity.profile)
   if ('error' in profile) return { error: `cannot reload profile "${identity.profile}": ${profile.error}` }
