@@ -140,7 +140,10 @@ async function settle(): Promise<void> {
   await vi.advanceTimersByTimeAsync(0)
 }
 
-function answerProbe(launcher: Wire, answer: { ok: boolean; reason?: string; transcript?: unknown }): void {
+function answerProbe(
+  launcher: Wire,
+  answer: { ok: boolean; reason?: string; transcript?: unknown; seenModel?: unknown },
+): void {
   const asked = frame(launcher, 'host_probe')
   if (asked === undefined) throw new Error('the launcher was never probed')
   launcher.send({ t: 'host_probe_result', id: asked.id, ...answer } as ClientMessage)
@@ -227,6 +230,28 @@ describe('resume host:mac through the host launcher', () => {
     const local = await resume({})
     expect(result(local)?.reason).toMatch(new RegExp(`^agent-x is already resuming on ${MAC}`))
     expect(rows('agent_resumed')).toHaveLength(1)
+  })
+
+  it.each([
+    ['keeps a pinned model the Mac transcript still shows', 'claude-opus-5-5', 'claude-opus-5-5'],
+    ['follows a switch the Mac transcript shows', 'claude-sonnet-5-6', 'claude-sonnet-5-6'],
+    ['keeps the pin with a launcher too old to say', undefined, 'claude-opus-5-5'],
+    ['ignores a model that is not one a launch may pass on', '--danger', 'claude-opus-5-5'],
+  ])('%s', async (_scenario, seenModel, launched) => {
+    const launcher = macLauncher()
+    stoppedAgent({
+      origin: 'adopted',
+      profile: 'inherited',
+      model: 'claude-opus-5-5',
+      model_pinned: 'true',
+      teleport_from: 'agent-x-before',
+    })
+
+    await resume({ host: 'mac' })
+    answerProbe(launcher, { ok: true, transcript: FOUND, ...(seenModel === undefined ? {} : { seenModel }) })
+    await settle()
+
+    expect(frame(launcher, 'host_spawn')?.launch.profile.model).toBe(launched)
   })
 
   // Mutation caught: a route refusal falling through to the local path, which refuses on the transcript.

@@ -32,6 +32,8 @@ export interface HostAnswer {
   reason?: string
   /** CC-1472: where a probe looked for the session it was asked to resume, and whether it was there. */
   transcript?: { path: string; found: boolean }
+  /** CC-1791: the model that session's transcript last shows; absent from an older launcher. */
+  seenModel?: string
   /** CC-1646: the probed path the launcher found missing on its machine. */
   missing?: HostProbeMissing
 }

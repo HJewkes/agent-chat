@@ -270,6 +270,7 @@ const PROFILE_KEYS: Record<Exclude<keyof AgentProfile, 'warnings'>, true> = {
   description: true,
   harness: true,
   model: true,
+  modelPinned: true,
   allowedTools: true,
   disallowedTools: true,
   isolation: true,
@@ -417,6 +418,8 @@ export function parseProfile(
     if (field in body) return { error: `${name}: "${field}" is not allowed — ${why}` }
 
   if (typeof body.model !== 'string' || body.model === '') return { error: `${name}: "model" is required` }
+  if (body.modelPinned !== undefined && typeof body.modelPinned !== 'boolean')
+    return { error: `${name}: "modelPinned" must be true or false` }
   const harness = harnessError(name, body)
   if (harness !== undefined) return { error: harness }
   if (!isStringArray(body.allowedTools))
@@ -462,6 +465,7 @@ export function parseProfile(
     description: typeof body.description === 'string' ? body.description : '',
     ...(isHarness(body.harness) ? { harness: body.harness } : {}),
     model: body.model,
+    ...(body.modelPinned === true ? { modelPinned: true } : {}),
     allowedTools: body.allowedTools,
     ...(denies.denied === undefined ? {} : { disallowedTools: denies.denied }),
     isolation: body.isolation as AgentProfile['isolation'],

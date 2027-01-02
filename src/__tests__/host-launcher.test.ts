@@ -556,6 +556,16 @@ describe('a host resume (CC-1472)', () => {
     expect(answer).toEqual({ ok: true, transcript: { path: file, found: true } })
   })
 
+  it('reports the model the transcript last shows (CC-1791)', () => {
+    const turn = { type: 'assistant', message: { role: 'assistant', model: 'claude-sonnet-5-6' } }
+    fs.writeFileSync(writeTranscript(configDir), `${JSON.stringify(turn)}\n`)
+    const { deps } = fakeDeps()
+
+    const answer = answerProbe({ cwd, configDir, surface: 'headless', resumeSession: SESSION }, LINUX, deps)
+
+    expect(answer).toMatchObject({ ok: true, seenModel: 'claude-sonnet-5-6' })
+  })
+
   it('refuses a probe whose transcript is missing, naming where it looked', () => {
     const { deps } = fakeDeps()
     const expected = transcriptPath(cwd, SESSION, configDir)

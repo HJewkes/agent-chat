@@ -34,8 +34,9 @@ import {
 } from '../protocol.js'
 import type { Allocation } from './isolation/index.js'
 import { recordedRole } from './profiles.js'
+import { seenModel } from './transcript.js'
 import { seatSurfaceFor } from './seats/charter.js'
-import { teleportConfig, type TeleportConfig } from './teleport-config.js'
+import { accountOf, recordedModel, teleportConfig, type TeleportConfig } from './teleport-config.js'
 import { shepherdRowsAsync } from '../shepherd-client.js'
 import { latestTeleportSection } from './seats/boot-read.js'
 import { defaultAutonomyRoot } from './seats/io.js'
@@ -302,13 +303,11 @@ function readOnce(read: ArgvReader): ArgvReader {
 
 /**
  * CC-951: the predecessor's `--effort` when its profile names none, so an adopted session keeps its own.
- * CC-1166: likewise its `--model` when the profile inherits one (`''`), which is an adopted session
- * whose transcript the broker could not read; a spawned profile's model and an explicit one both win.
+ * Its model is not decided here but in `adoptedProfile`.
  */
 const withCarried = (profile: AgentProfile, carried: CarriedFlags): AgentProfile => ({
   ...profile,
   ...(profile.effort === undefined && carried.effort !== undefined ? { effort: carried.effort } : {}),
-  ...(profile.model === '' && carried.model !== undefined ? { model: carried.model } : {}),
 })
 
 /**
@@ -365,6 +364,8 @@ export interface LauncherAnswer {
   reason?: string
   /** CC-1472: a probe's verdict on the session it was asked to resume. */
   transcript?: { path: string; found: boolean }
+  /** CC-1791: the model that session's transcript last shows; absent from an older launcher. */
+  seenModel?: string
   /** CC-1646: the probed path that does not exist on the launcher's machine. */
   missing?: HostProbeMissing
 }
@@ -585,6 +586,7 @@ interface Cleared {
   landed: string | undefined
   /** CC-894: the account a `least-used` seat's successor starts on. */
   leastUsed: SuccessorAccount | undefined
+  read: ArgvReader
 }
 
 /** What the handoff write hands the pending entry. */
@@ -592,7 +594,6 @@ interface Started {
   descendantId: string
   handoffId: number
   restated: string[]
-  read: ArgvReader
 }
 
 /** CC-892: the account a successor resumes on, and the one it left when the move went through. */
@@ -733,7 +734,8 @@ export class Teleport {
       move === undefined && !remote && route.site !== 'launcher'
         ? this.leastUsedSuccessor(subject.name, configDir)
         : undefined
-    const config = this.configFor(req, identity, route)
+    const read = readOnce(this.readArgv)
+    const config = this.configFor(req, identity, route, read)
     if ('reason' in config) return config
     const landing = await this.landingFor(subject, route, config.surface, leastUsed?.dir ?? configDir)
     if ('reason' in landing) return landing
@@ -744,7 +746,7 @@ export class Teleport {
         'config',
         `${subject.name} is a worker, so its successor cannot run with Remote Control; only a coordinator may`,
       )
-    return { identity, route, move, config, remote, worker, landed: landing.landed, leastUsed }
+    return { identity, route, move, config, remote, worker, landed: landing.landed, leastUsed, read }
   }
 
   private placeFor(req: TeleportRequest): Placed | Refusal {
@@ -765,12 +767,15 @@ export class Teleport {
     req: TeleportRequest,
     identity: AgentIdentity,
     route: Destination,
+    read: ArgvReader,
   ): TeleportConfig | Refusal {
     const { subject } = req
     const config = teleportConfig({
       identity,
       subject,
       model: req.model,
+      recorded: recordedModel(this.core.agents.spawnMeta(subject.agentId)),
+      seenModel: () => this.seenModelOf(req, identity, read),
       requested: req.surface,
       seatSurface: seatSurfaceFor(readSeatFile(this.seatTeleport.autonomyRoot, subject.name), route.host),
       platform: this.platformAt(route, req.hostPlatform),
@@ -799,9 +804,8 @@ export class Teleport {
     const { subject } = req
     const { route, move, landed } = cleared
     const descendantId = newMsgId()
-    const read = readOnce(this.readArgv)
     const handoffId = this.recordHandoff(req, descendantId, restated, cleared)
-    const entry = this.pendingEntry(req, { descendantId, handoffId, restated, read }, cleared)
+    const entry = this.pendingEntry(req, { descendantId, handoffId, restated }, cleared)
     this.pending.set(subject.agentId, entry)
     if (landed !== undefined)
       this.attachNotes.set(descendantId, {
@@ -844,8 +848,8 @@ export class Teleport {
 
   private pendingEntry(
     req: TeleportRequest,
-    { descendantId, handoffId, restated, read }: Started,
-    { identity, route, move, config, remote, worker, landed, leastUsed }: Cleared,
+    { descendantId, handoffId, restated }: Started,
+    { identity, route, move, config, remote, worker, landed, leastUsed, read }: Cleared,
   ): Pending {
     const { subject } = req
     return {
@@ -1016,6 +1020,19 @@ export class Teleport {
   private carriedFlags(req: TeleportRequest, remote: boolean, read: ArgvReader): CarriedFlags {
     const local = remote ? undefined : hostCarriedFlags(req.subject.hostPid, read)
     return local ?? req.launchSeen ?? { channels: [] }
+  }
+
+  /**
+   * CC-1166/CC-1791: a remote session's own report beats a transcript here, which can only be a copy.
+   * The transcript is looked for under the session's OWN account, which may not be the broker's (CC-100).
+   * Argv comes last: it shows the launch model, not one switched to since.
+   */
+  private seenModelOf(req: TeleportRequest, identity: AgentIdentity, read: ArgvReader): string | undefined {
+    const { subject } = req
+    const reported = req.launchSeen?.model
+    const transcript = () => seenModel(subject.cwd, identity.sessionId, accountOf(subject, identity))
+    if (onAnotherHost(subject)) return reported ?? transcript()
+    return transcript() ?? reported ?? hostCarriedFlags(subject.hostPid, read)?.model
   }
 
   /** Read now, while the predecessor is still running: once it ends there is no argv left to read. */

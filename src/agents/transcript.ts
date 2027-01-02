@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { logEvent } from '../broker/log.js'
 import { profileDir } from './config-dir.js'
 import {
   claudeSourceFromPath,
@@ -198,6 +199,16 @@ export function observedModel(
   if (!found.exists) return undefined
   const model = readModel(found.path)
   return model?.status === 'observed' ? model.value : undefined
+}
+
+/** {@link observedModel} where a transcript that cannot be read must not stop the launch. */
+export function seenModel(...where: Parameters<typeof observedModel>): string | undefined {
+  try {
+    return observedModel(...where)
+  } catch (error) {
+    logEvent('model_unreadable', { session: where[1], error: String(error) })
+    return undefined
+  }
 }
 
 /** Only the tail is read: a long session's transcript runs to megabytes. */

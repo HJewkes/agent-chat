@@ -38,7 +38,7 @@ import { INTEGRITY_QUARANTINE, INTEGRITY_WIRED_SINCE } from './event-log.js'
 import { SettingsWatch } from './settings-watch.js'
 import { sendMeta, sendMetaRefusal } from './send-meta.js'
 import { type Escalation, type IdentityBinding, type RouteResult } from './registry.js'
-import { sanitizeCarried, type CarriedFlags } from './host-channels.js'
+import { isCarriedModel, sanitizeCarried, type CarriedFlags } from './host-channels.js'
 import {
   BrokerCore,
   readoptRegistration,
@@ -447,6 +447,12 @@ const callerAgentOf = (
   if (agent !== undefined) return { callerAgent: `claude-code:${agent}` }
   const gap = humanProofGap(peerPid, peer)
   return gap === undefined ? {} : { humanUnproven: gap }
+}
+
+/** CC-1791: the model a launcher read from a transcript; it reaches an argv, so it passes the carried-model check. */
+const seenModelOf = (msg: object): { seenModel?: string } => {
+  const { seenModel } = msg as { seenModel?: unknown }
+  return typeof seenModel === 'string' && isCarriedModel(seenModel) ? { seenModel } : {}
 }
 
 /** CC-1472: a launcher's transcript verdict, kept only when well formed, so a garbled one reads as none. */
@@ -2599,6 +2605,7 @@ export class SocketServer {
           ok: msg.ok === true,
           ...(msg.reason === undefined ? {} : { reason: String(msg.reason) }),
           ...transcriptVerdictOf(msg),
+          ...seenModelOf(msg),
           ...missingOf(msg),
         })
         return

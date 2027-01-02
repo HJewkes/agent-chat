@@ -1588,6 +1588,148 @@ describe('an ordinary human-started session', () => {
   })
 })
 
+/** CC-1791: a launch runs on the latest model of its class unless the profile pins one. */
+describe('the model a spawn or teleport launches on', () => {
+  const modelOf = (agentId: string): string | undefined => {
+    const { args } = planFor(agentId)
+    return args[args.indexOf('--model') + 1]
+  }
+  const raises = (): string[] =>
+    readBrokerLog()
+      .split('\n')
+      .filter(line => line.includes('"model_raised"'))
+      .map(line => (JSON.parse(line) as { message: string }).message)
+  const spawnLead = (over: Record<string, unknown>): Promise<string> =>
+    spawnAgent({ profile: installCoordinatorProfile(over), surface: 'headless' })
+  async function succeed(agentId: string, over: Record<string, unknown> = {}): Promise<string> {
+    const result = await supervisor.teleport({ subject: subject(agentId, over), handoff: 'h' })
+    await vi.advanceTimersByTimeAsync(COUNTDOWN_MS)
+    expect(result.ok).toBe(true)
+    return result.agentId as string
+  }
+
+  it('raises an older full ID on spawn, records it, and logs the raise once', async () => {
+    const agentId = await spawnLead({ model: 'claude-opus-5-5' })
+
+    expect(modelOf(agentId)).toBe('claude-opus-5-6')
+    expect(spawnRowFor(agentId)?.meta.model).toBe('claude-opus-5-6')
+    expect(raises()).toEqual(['model claude-opus-5-5 -> claude-opus-5-6 (latest of class)'])
+  })
+
+  it('leaves an alias alone', async () => {
+    const agentId = await spawnLead({ model: 'opus' })
+
+    expect(modelOf(agentId)).toBe('opus')
+    expect(raises()).toEqual([])
+  })
+
+  it('keeps a pinned model across a spawn and its teleport', async () => {
+    const agentId = await spawnLead({ model: 'claude-opus-5-5', modelPinned: true })
+    const successor = await succeed(agentId)
+
+    expect(modelOf(agentId)).toBe('claude-opus-5-5')
+    expect(modelOf(successor)).toBe('claude-opus-5-5')
+    expect(raises()).toEqual([])
+  })
+
+  it('raises the profile model again on the teleport successor', async () => {
+    const successor = await succeed(await spawnLead({ model: 'claude-opus-5-5' }))
+
+    expect(modelOf(successor)).toBe('claude-opus-5-6')
+    expect(spawnRowFor(successor)?.meta.model).toBe('claude-opus-5-6')
+  })
+
+  it('launches the newest opus for a teleport carrying --model claude-opus-5-5', async () => {
+    supervisor.close()
+    makeSupervisor(undefined, () => 'claude --model claude-opus-5-5')
+    const cwd = workspace()
+    const agentId = adoptSession('cc27', cwd)
+
+    const successor = await succeed(agentId, { name: 'cc27', cwd })
+
+    expect(modelOf(successor)).toBe('claude-opus-5-6')
+    expect(spawnRowFor(successor)?.meta.model).toBe('claude-opus-5-6')
+    expect(raises()).toEqual(['model claude-opus-5-5 -> claude-opus-5-6 (latest of class)'])
+  })
+
+  it('raises the model an adopted session was observed on', async () => {
+    const cwd = workspace()
+    const configDir = workspace()
+    const agentId = adoptSession('cc27', cwd)
+    const transcript = transcriptPath(cwd, 'session-uuid-1', configDir)
+    fs.mkdirSync(path.dirname(transcript), { recursive: true })
+    const turn = { type: 'assistant', message: { role: 'assistant', model: 'claude-sonnet-5-5' } }
+    fs.writeFileSync(transcript, `${JSON.stringify(turn)}\n`)
+
+    const successor = await succeed(agentId, { name: 'cc27', cwd, configDir })
+
+    expect(modelOf(successor)).toBe('claude-sonnet-5-6')
+  })
+
+  /** An adopted session teleported onto an explicit model, and its successor's transcript path. */
+  async function teleportedOnto(model: string) {
+    const cwd = workspace()
+    const over = { name: 'cc27', cwd, configDir: workspace() }
+    const requested = { subject: subject(adoptSession('cc27', cwd), over), handoff: 'h', model }
+    const { agentId } = await supervisor.teleport(requested)
+    await vi.advanceTimersByTimeAsync(COUNTDOWN_MS)
+    const successor = core.agents.get(agentId as string)!
+    const transcript = transcriptPath(successor.cwd, successor.sessionId, successor.configDir)
+    fs.mkdirSync(path.dirname(transcript), { recursive: true })
+    return { agentId: successor.agentId, over, transcript }
+  }
+  const turnOn = (model: string): string =>
+    `${JSON.stringify({ type: 'assistant', message: { role: 'assistant', model } })}\n`
+
+  it.each([
+    ['keeps the explicit older model', 'claude-opus-5-5', 'claude-opus-5-5[1m]'],
+    ['follows a switch to another model', 'claude-sonnet-5-6', 'claude-sonnet-5-6'],
+  ])('%s when the successor of an adopted teleport resumes', async (_scenario, observed, launched) => {
+    const { agentId, transcript } = await teleportedOnto('claude-opus-5-5[1m]')
+    expect(modelOf(agentId)).toBe('claude-opus-5-5[1m]')
+    fs.writeFileSync(transcript, turnOn(observed))
+    const exit = (supervisor as unknown as { recordExit: (id: string, o: unknown) => Promise<void> })
+      .recordExit
+    await exit.call(supervisor, agentId, { code: 0, signal: null })
+    fs.rmSync(planPath(agentId))
+
+    const resumed = await supervisor.resume('cc27', { surface: 'headless' })
+
+    expect(resumed).toMatchObject({ ok: true, agentId })
+    expect(modelOf(agentId)).toBe(launched)
+    expect(raises()).toEqual([])
+  })
+
+  it.each([
+    ['keeps the pin while a remote session reports it', 'claude-opus-5-5', 'claude-opus-5-5', true],
+    ['follows the model a remote session reports', 'claude-sonnet-5-6', 'claude-sonnet-5-6', undefined],
+    ['keeps the pin when a remote session reports nothing', undefined, 'claude-opus-5-5', true],
+  ])('%s', async (_scenario, reported, launched, pinned) => {
+    const { agentId, over } = await teleportedOnto('claude-opus-5-5')
+    await supervisor.teleport({
+      subject: subject(agentId, { ...over, host: 'caller-host' }),
+      handoff: 'h',
+      launchSeen: { channels: [], ...(reported === undefined ? {} : { model: reported }) },
+    })
+    const plan = supervisor.teleportPlan(agentId)
+    await vi.advanceTimersByTimeAsync(COUNTDOWN_MS)
+
+    const launch = (await plan).launch
+    expect(launch?.profile.model).toBe(launched)
+    expect(launch?.profile.modelPinned).toBe(pinned)
+  })
+
+  it.each([
+    ['keeps an explicit model across a second teleport', 'claude-opus-5-5', 'claude-opus-5-5[1m]'],
+    ['drops the pin once the session has switched model', 'claude-sonnet-5-5', 'claude-sonnet-5-6'],
+  ])('%s', async (_scenario, observed, launched) => {
+    const { agentId, over, transcript } = await teleportedOnto('claude-opus-5-5[1m]')
+    fs.writeFileSync(transcript, turnOn(observed))
+
+    expect(modelOf(await succeed(agentId, over))).toBe(launched)
+  })
+})
+
 /**
  * CC-881: a session on another host (the broker forwarded over a socket) cannot be ended or
  * relaunched from here, so the broker hands its relaunch plan back for the caller to execute.

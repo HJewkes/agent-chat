@@ -89,7 +89,8 @@ export function remoteResumeRefusal(
 export type TranscriptProbe = (host: string, probe: HostProbe) => Promise<LauncherAnswer>
 
 export type ProbedTranscript =
-  { transcript: TranscriptVerdict } | { refusal: string; verdict: { transcript?: TranscriptVerdict } }
+  | { transcript: TranscriptVerdict; seenModel?: string }
+  | { refusal: string; verdict: { transcript?: TranscriptVerdict } }
 
 /** The launcher's own verdict on the transcript. An ok with no verdict is from a launcher too old to have looked. */
 export async function probeTranscript(
@@ -113,7 +114,10 @@ export async function probeTranscript(
         'update agent-chat there and restart its launcher',
       verdict,
     }
-  return { transcript: answer.transcript }
+  return {
+    transcript: answer.transcript,
+    ...(answer.seenModel === undefined ? {} : { seenModel: answer.seenModel }),
+  }
 }
 
 /** R1: the caller's host wins, but a second copy here is named, since the two now diverge. */
