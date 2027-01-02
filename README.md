@@ -252,7 +252,9 @@ message from stdin instead of `--message`, keeping the text out of `ps` and argv
 A spawn, teleport or resume raises a full model ID that names an older model of its
 class (`claude-opus-5-5`) to the newest one, and logs `model_raised`. Aliases such as
 `opus` pass through. A profile with `"modelPinned": true` keeps its model, as does a
-`model` argument to `agent_teleport`. The newest IDs are in `src/agents/models.ts`.
+`model` argument to `agent_teleport`; for a session you started by hand, later resumes
+and teleports keep that one too, until the session switches model. The newest IDs are
+in `src/agents/models.ts`.
 
 `chat_list` splits what it knows about a session by trust, not by topic (CC-11).
 The **observed** half — git branch, checkout, whether that checkout is a linked

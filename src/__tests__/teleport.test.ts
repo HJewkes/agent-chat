@@ -1665,6 +1665,47 @@ describe('the model a spawn or teleport launches on', () => {
 
     expect(modelOf(successor)).toBe('claude-sonnet-5-6')
   })
+
+  /** An adopted session teleported onto an explicit model, and its successor's transcript path. */
+  async function teleportedOnto(model: string) {
+    const cwd = workspace()
+    const over = { name: 'cc27', cwd, configDir: workspace() }
+    const requested = { subject: subject(adoptSession('cc27', cwd), over), handoff: 'h', model }
+    const { agentId } = await supervisor.teleport(requested)
+    await vi.advanceTimersByTimeAsync(COUNTDOWN_MS)
+    const successor = core.agents.get(agentId as string)!
+    const transcript = transcriptPath(successor.cwd, successor.sessionId, successor.configDir)
+    fs.mkdirSync(path.dirname(transcript), { recursive: true })
+    return { agentId: successor.agentId, over, transcript }
+  }
+  const turnOn = (model: string): string =>
+    `${JSON.stringify({ type: 'assistant', message: { role: 'assistant', model } })}\n`
+
+  it('keeps the explicit older model of an adopted teleport when its successor resumes', async () => {
+    const { agentId, transcript } = await teleportedOnto('claude-opus-5-5')
+    expect(modelOf(agentId)).toBe('claude-opus-5-5')
+    fs.writeFileSync(transcript, turnOn('claude-opus-5-5'))
+    const exit = (supervisor as unknown as { recordExit: (id: string, o: unknown) => Promise<void> })
+      .recordExit
+    await exit.call(supervisor, agentId, { code: 0, signal: null })
+    fs.rmSync(planPath(agentId))
+
+    const resumed = await supervisor.resume('cc27', { surface: 'headless' })
+
+    expect(resumed).toMatchObject({ ok: true, agentId })
+    expect(modelOf(agentId)).toBe('claude-opus-5-5')
+    expect(raises()).toEqual([])
+  })
+
+  it.each([
+    ['keeps an explicit model across a second teleport', 'claude-opus-5-5', 'claude-opus-5-5[1m]'],
+    ['drops the pin once the session has switched model', 'claude-sonnet-5-5', 'claude-sonnet-5-6'],
+  ])('%s', async (_scenario, observed, launched) => {
+    const { agentId, over, transcript } = await teleportedOnto('claude-opus-5-5[1m]')
+    fs.writeFileSync(transcript, turnOn(observed))
+
+    expect(modelOf(await succeed(agentId, over))).toBe(launched)
+  })
 })
 
 /**

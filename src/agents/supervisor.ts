@@ -244,7 +244,7 @@ import {
 } from './crash-loop.js'
 import { canonicalRootOf, gitRootOf, isTrusted, trustGap } from './trust.js'
 import { launchedByBroker, stoppedAt } from './identity.js'
-import { inheritedProfile } from './teleport-config.js'
+import { inheritedProfile, recordedPin } from './teleport-config.js'
 import { atLatestModel } from './models.js'
 import { agentDir, cliEntry, gitHooksDir, home, operatorHoldPath, profilesDir } from '../paths.js'
 import { laneHoldRefusal } from './seats/lane-hold.js'
@@ -5273,8 +5273,10 @@ export class Supervisor implements TeleportHost {
 
   /** CC-1453: a hand-started session's teleport successor runs on what it inherited, which no profile file holds. */
   private resumeProfile(identity: AgentIdentity, by: string | undefined): AgentProfile | { error: string } {
-    if (identity.origin === 'adopted')
-      return atLatestModel(inheritedProfile(this.core.agents.spawnMeta(identity.agentId).model))
+    if (identity.origin === 'adopted') {
+      const meta = this.core.agents.spawnMeta(identity.agentId)
+      return atLatestModel(inheritedProfile(meta.model, recordedPin(meta) !== undefined))
+    }
     return this.loadLaunchableProfile(identity.profile, by)
   }
 
@@ -5965,6 +5967,7 @@ export class Supervisor implements TeleportHost {
         name: input.name,
         profile: input.profile.name,
         model: input.profile.model,
+        ...(input.profile.modelPinned ? { model_pinned: 'true' } : {}),
         surface: input.surface,
         isolation,
         cwd: allocation.cwd,

@@ -35,7 +35,7 @@ import {
 import type { Allocation } from './isolation/index.js'
 import { recordedRole } from './profiles.js'
 import { seatSurfaceFor } from './seats/charter.js'
-import { teleportConfig, type TeleportConfig } from './teleport-config.js'
+import { recordedPin, teleportConfig, type TeleportConfig } from './teleport-config.js'
 import { shepherdRowsAsync } from '../shepherd-client.js'
 import { latestTeleportSection } from './seats/boot-read.js'
 import { defaultAutonomyRoot } from './seats/io.js'
@@ -773,6 +773,7 @@ export class Teleport {
       identity,
       subject,
       model: req.model,
+      pinnedModel: recordedPin(this.core.agents.spawnMeta(subject.agentId)),
       requested: req.surface,
       seatSurface: seatSurfaceFor(readSeatFile(this.seatTeleport.autonomyRoot, subject.name), route.host),
       platform: this.platformAt(route, req.hostPlatform),

@@ -37,10 +37,11 @@ const isSurfaceName = (value: string): value is SurfaceName =>
  * session's configuration, it would invent one and call it continuity. Its
  * `surface` is a placeholder; `teleportConfig` chooses the real one.
  */
-export const inheritedProfile = (model: string | undefined): AgentProfile => ({
+export const inheritedProfile = (model: string | undefined, pinned = false): AgentProfile => ({
   name: 'inherited',
   description: 'the configuration the predecessor session was already running under',
   model: model ?? '',
+  ...(pinned ? { modelPinned: true } : {}),
   allowedTools: [],
   isolation: 'none',
   surface: LEGACY_SURFACE,
@@ -63,6 +64,8 @@ export interface TeleportConfigInput {
   identity: AgentIdentity
   subject: TeleportSubject
   model?: string | undefined
+  /** CC-1791: the model an earlier teleport named for this session; see {@link recordedPin}. */
+  pinnedModel?: string | undefined
   /** An explicit surface from the caller: refused, never replaced, when the destination cannot run it. */
   requested?: SurfaceName | undefined
   /** The seat file's surface for the destination machine. */
@@ -103,19 +106,36 @@ export function teleportConfig(input: TeleportConfigInput): TeleportConfig | { e
   }
 }
 
+/** CC-1791: the model a teleport named for an adopted session's successor, which no profile file can pin. */
+export const recordedPin = (meta: Record<string, string>): string | undefined =>
+  meta.model_pinned === 'true' ? meta.model : undefined
+
+/** A transcript may add a date to the launched ID and never shows its `[1m]` suffix. */
+const bareModel = (model: string): string => model.replace(/\[[^\]]*\]$/, '').replace(/-\d{8}$/, '')
+
+/** What an adopted session's successor runs on. A pin lapses once the session is seen on another model. */
+function adoptedProfile(
+  model: string | undefined,
+  pinnedModel: string | undefined,
+  observed: string | undefined,
+): AgentProfile {
+  if (model !== undefined) return inheritedProfile(model, true)
+  if (pinnedModel !== undefined && (observed === undefined || bareModel(observed) === bareModel(pinnedModel)))
+    return inheritedProfile(pinnedModel, true)
+  return inheritedProfile(observed === undefined ? undefined : raisedModel(observed))
+}
+
 function baseConfig(
   input: TeleportConfigInput,
 ): { profile: AgentProfile; recorded: SurfaceName | undefined } | { error: string } {
-  const { identity, subject, model, loadProfile } = input
+  const { identity, subject, model, pinnedModel, loadProfile } = input
   if (identity.origin === 'adopted') {
     // The transcript is under the session's OWN config dir, which for a session
     // on a dedicated account is not the broker's: without it the model could not
     // be observed and every teleport of such a session silently fell back to the
     // harness default (CC-100).
     const observed = observedModel(subject.cwd, identity.sessionId, accountOf(subject, identity))
-    // CC-1791: a model the request names is deliberate and kept; an observed one is raised.
-    const inherited = model ?? (observed === undefined ? undefined : raisedModel(observed))
-    return { profile: inheritedProfile(inherited), recorded: undefined }
+    return { profile: adoptedProfile(model, pinnedModel, observed), recorded: undefined }
   }
   const profile = loadProfile(identity.profile)
   if ('error' in profile) return { error: `cannot reload profile "${identity.profile}": ${profile.error}` }
