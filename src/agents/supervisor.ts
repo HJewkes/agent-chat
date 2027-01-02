@@ -245,6 +245,7 @@ import {
 import { canonicalRootOf, gitRootOf, isTrusted, trustGap } from './trust.js'
 import { launchedByBroker, stoppedAt } from './identity.js'
 import { inheritedProfile } from './teleport-config.js'
+import { atLatestModel } from './models.js'
 import { agentDir, cliEntry, gitHooksDir, home, operatorHoldPath, profilesDir } from '../paths.js'
 import { laneHoldRefusal } from './seats/lane-hold.js'
 import { logEvent } from '../broker/log.js'
@@ -2881,7 +2882,7 @@ export class Supervisor implements TeleportHost {
     const profile = this.loadCheckedProfile(name, by, false)
     if ('error' in profile) return profile
     const harness = harnessRefusal(profile)
-    return harness === undefined ? profile : { error: harness }
+    return harness === undefined ? atLatestModel(profile) : { error: harness }
   }
 
   /**
@@ -3145,9 +3146,10 @@ export class Supervisor implements TeleportHost {
 
     const loaded = this.loadCheckedProfile(req.profile, req.requestedBy, isHumanSpawn(req), req.humanUnproven)
     if ('error' in loaded) return this.refuse(req, loaded.error)
-    const { profile, startsRoot } = this.seatLaunchOf(req, loaded)
-    const harness = harnessRefusal(profile)
+    const { profile: asWritten, startsRoot } = this.seatLaunchOf(req, loaded)
+    const harness = harnessRefusal(asWritten)
     if (harness) return this.refuse(req, harness, { code: HARNESS_UNSUPPORTED, retryable: false })
+    const profile = atLatestModel(asWritten)
     const lineage = this.lineageOf(req, {
       depth: this.depthOf(req.parentAgentId),
       coordinatorDepth: requester.coordinatorDepth + (roleOf(profile) === 'coordinator' ? 1 : 0),
@@ -5272,7 +5274,7 @@ export class Supervisor implements TeleportHost {
   /** CC-1453: a hand-started session's teleport successor runs on what it inherited, which no profile file holds. */
   private resumeProfile(identity: AgentIdentity, by: string | undefined): AgentProfile | { error: string } {
     if (identity.origin === 'adopted')
-      return inheritedProfile(this.core.agents.spawnMeta(identity.agentId).model)
+      return atLatestModel(inheritedProfile(this.core.agents.spawnMeta(identity.agentId).model))
     return this.loadLaunchableProfile(identity.profile, by)
   }
 

@@ -3,6 +3,7 @@ import { chooseSurface } from './surface-resolution.js'
 import type { TeleportSubject } from './teleport.js'
 import { observedModel } from './transcript.js'
 import type { AgentProfile } from './types.js'
+import { raisedModel } from './models.js'
 
 /** The surface a remote caller that never reported its OS gets, as before CC-951. */
 const LEGACY_SURFACE: SurfaceName = 'iterm-tab'
@@ -112,7 +113,9 @@ function baseConfig(
     // be observed and every teleport of such a session silently fell back to the
     // harness default (CC-100).
     const observed = observedModel(subject.cwd, identity.sessionId, accountOf(subject, identity))
-    return { profile: inheritedProfile(model ?? observed), recorded: undefined }
+    // CC-1791: a model the request names is deliberate and kept; an observed one is raised.
+    const inherited = model ?? (observed === undefined ? undefined : raisedModel(observed))
+    return { profile: inheritedProfile(inherited), recorded: undefined }
   }
   const profile = loadProfile(identity.profile)
   if ('error' in profile) return { error: `cannot reload profile "${identity.profile}": ${profile.error}` }

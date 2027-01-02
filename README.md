@@ -249,6 +249,11 @@ message from stdin instead of `--message`, keeping the text out of `ps` and argv
 | `agent_logs(name, limit?)`                                                | Read a headless agent's settings-level permission-denial trace.                                                                                                        |
 | `chat_transcript(name?, limit?)`                                          | Recent turns of a session's own transcript.                                                                                                                            |
 
+A spawn, teleport or resume raises a full model ID that names an older model of its
+class (`claude-opus-5-5`) to the newest one, and logs `model_raised`. Aliases such as
+`opus` pass through. A profile with `"modelPinned": true` keeps its model, as does a
+`model` argument to `agent_teleport`. The newest IDs are in `src/agents/models.ts`.
+
 `chat_list` splits what it knows about a session by trust, not by topic (CC-11).
 The **observed** half — git branch, checkout, whether that checkout is a linked
 worktree — is derived from the session's own process at registration; no tool

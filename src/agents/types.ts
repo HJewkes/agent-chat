@@ -94,6 +94,8 @@ export interface AgentProfile {
   /** Absent means `claude-code`. A `codex` profile loads but refuses every launch until its launch plan exists (CC-1517). */
   harness?: Harness
   model: string
+  /** CC-1791: launch on exactly `model`; absent, an older full ID is raised to the latest of its class. */
+  modelPinned?: boolean
   /**
    * Passed to --allowed-tools, and THE permission lever. Declare the narrowest
    * set that actually completes the work: too wide leaks authority, too narrow

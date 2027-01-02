@@ -64,6 +64,7 @@ import {
   type AccountMoves,
 } from './teleport-account.js'
 import type { AgentProfile } from './types.js'
+import { raisedModel } from './models.js'
 
 /**
  * Teleport: a session ends itself deliberately and starts a successor that boots
@@ -304,11 +305,12 @@ function readOnce(read: ArgvReader): ArgvReader {
  * CC-951: the predecessor's `--effort` when its profile names none, so an adopted session keeps its own.
  * CC-1166: likewise its `--model` when the profile inherits one (`''`), which is an adopted session
  * whose transcript the broker could not read; a spawned profile's model and an explicit one both win.
+ * CC-1791: a carried model has no profile to pin it, so an older one is raised.
  */
 const withCarried = (profile: AgentProfile, carried: CarriedFlags): AgentProfile => ({
   ...profile,
   ...(profile.effort === undefined && carried.effort !== undefined ? { effort: carried.effort } : {}),
-  ...(profile.model === '' && carried.model !== undefined ? { model: carried.model } : {}),
+  ...(profile.model === '' && carried.model !== undefined ? { model: raisedModel(carried.model) } : {}),
 })
 
 /**
